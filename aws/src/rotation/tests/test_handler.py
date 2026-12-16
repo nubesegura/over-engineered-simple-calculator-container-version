@@ -251,7 +251,7 @@ def test_clone_without_base_group_role_is_rejected(env: Env) -> None:
         env.step("setSecret")
 
 
-BUNDLE = Path(h.__file__).with_name("rds-global-bundle.pem")
+BUNDLE = Path(h.__file__).with_name("rds-global-bundle.crt")
 
 
 def test_tls_context_verifies_certificate_and_hostname_with_the_packaged_bundle(
