@@ -248,7 +248,7 @@ Resources:
       Environment:
         Variables:
           MASTER_SECRET_ARN: !Ref MasterSecretArn
-          DB_SSL_CA_FILE: /var/task/rds-global-bundle.pem
+          DB_SSL_CA_FILE: /var/task/rds-global-bundle.crt
       VpcConfig:
         SubnetIds: !Ref PrivateSubnetIds
         SecurityGroupIds:

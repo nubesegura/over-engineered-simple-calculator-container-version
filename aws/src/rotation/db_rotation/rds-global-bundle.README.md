@@ -1,6 +1,6 @@
 # RDS CA bundle
 
-`rds-global-bundle.pem` is the official Amazon RDS global certificate bundle, packaged with the
+`rds-global-bundle.crt` is the official Amazon RDS global certificate bundle, packaged with the
 rotation function so it can verify the database server certificate (`DB_SSL_CA_FILE`).
 
 - Source: https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
