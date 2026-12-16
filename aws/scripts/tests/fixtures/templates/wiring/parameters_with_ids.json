@@ -1,0 +1,13 @@
+{
+  "Parameters": {
+    "EnvironmentType": "dev",
+    "BoundaryArn": "arn:aws:iam::123456789012:policy/some",
+    "AccountNumber": "123456789012",
+    "AlertEmail": "someone@example.com",
+    "CertificateArn": "arn:aws:acm:us-east-2:123456789012:certificate/abc",
+    "SubnetId": "subnet-0123456789abcdef0",
+    "PoolId": "us-east-2_AbCdEf123",
+    "ImageTag": "abc"
+  },
+  "Tags": {"env-type": "dev"}
+}

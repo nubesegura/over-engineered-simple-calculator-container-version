@@ -1,0 +1,16 @@
+# Build context is aws/src/backend: send only what the Dockerfile copies.
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.import_linter_cache
+**/.coverage
+calculator_core/tests
+calculator_core/requirements-dev.txt
+calculator_core/.importlinter
+calculator_core/ruff.toml
+.env*
+*.pem
+*.key

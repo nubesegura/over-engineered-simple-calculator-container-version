@@ -1,0 +1,10 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  EnvironmentType:
+    Type: String
+    AllowedValues: [dev, prod, qa]
+  LogRetentionDays:
+    Type: String
+  OnlyHere:
+    Type: String
+Resources: {}

@@ -1,0 +1,11 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Sample:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "sns-${Name}"
+      DisplayName: !GetAtt Other.Outputs.Key
+      KmsMasterKeyId: !GetAtt [Other, Arn]
+      Tags:
+        - Key: a
+          Value: !If [IsProd, !Ref Name, !Join ["-", [x, !Select [0, !Split [",", "a,b"]]]]]

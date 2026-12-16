@@ -1,0 +1,497 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Foundation root stack of the calculator container backend: security, network, NAT scheduler, registry,
+  storage, database, rotation, cluster and cache nested stacks. It changes rarely; the app root stack
+  consumes its outputs as typed parameters read by the deploy script (no exports).
+
+# TemplateURL holds local paths on purpose: sam package uploads the children and rewrites them.
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  PermissionsBoundaryName:
+    Type: String
+    Description: Name of the baseline IAM permissions boundary policy attached to every role
+    AllowedPattern: ^iamp-[a-z0-9]+-baseline-boundary-org$
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block of the VPC, a /16 (10.20.0.0/16 dev, 10.21.0.0/16 prod)
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/16$
+
+  EnableFlowLogs:
+    Type: String
+    Description: VPC flow log (prod only)
+    AllowedValues: ["true", "false"]
+
+  KmsDeletionWindowDays:
+    Type: Number
+    Description: Waiting period before the key is deleted, in days (7 in dev, 30 in prod)
+    MinValue: 7
+    MaxValue: 30
+
+  LogRetentionDays:
+    Type: Number
+    Description: Retention in days of the log groups (14 in dev, 90 in prod)
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  NatScheduleEnabled:
+    Type: String
+    Description: Nightly NAT shutdown (true in dev); false in prod keeps the NAT on and disables both schedules
+    AllowedValues: ["true", "false"]
+
+  NatOffSchedule:
+    Type: String
+    Description: EventBridge Scheduler cron expression that removes the NAT gateway
+    AllowedPattern: ^cron\(.+\)$
+
+  NatOnSchedule:
+    Type: String
+    Description: EventBridge Scheduler cron expression that creates the NAT gateway
+    AllowedPattern: ^cron\(.+\)$
+
+  NatTimeZone:
+    Type: String
+    Description: IANA time zone of both NAT schedules
+    AllowedPattern: ^[A-Za-z_]+/[A-Za-z_]+$
+
+  RotationWindowStartHourUtc:
+    Type: Number
+    Description: Start hour (UTC) of the rotation window; it must sit inside the NAT-on hours
+    MinValue: 0
+    MaxValue: 23
+
+  RotationWindowDuration:
+    Type: String
+    Description: Length of the rotation window (for example 8h); it cannot cross midnight UTC
+    AllowedPattern: ^[0-9]+h$
+
+  IngestProcessedRetentionDays:
+    Type: Number
+    Description: Days before objects under processed/ expire
+    MinValue: 1
+
+  IngestRejectedRetentionDays:
+    Type: Number
+    Description: Days before objects under rejected/ expire
+    MinValue: 1
+
+  IngestReportsRetentionDays:
+    Type: Number
+    Description: Days before objects under reports/ expire
+    MinValue: 1
+
+  DbBackupRetentionDays:
+    Type: Number
+    Description: Automated backup retention of the database in days (1 in dev, 15 in prod)
+    MinValue: 1
+    MaxValue: 35
+
+  DbDeletionProtection:
+    Type: String
+    Description: Deletion protection of the database instance (true in prod)
+    AllowedValues: ["true", "false"]
+
+  EnableDbLogExports:
+    Type: String
+    Description: Export the database engine logs to CloudWatch Logs (prod only)
+    AllowedValues: ["true", "false"]
+
+  EnableContainerInsights:
+    Type: String
+    Description: Container Insights on the cluster (prod only)
+    AllowedValues: ["true", "false"]
+
+  ForceDestroyData:
+    Type: String
+    Description: Delete registry repositories that still hold images when the stack is deleted (dev only)
+    AllowedValues: ["true", "false"]
+
+  EnableXRay:
+    Type: String
+    Description: Active X-Ray tracing of the helper functions (prod only)
+    AllowedValues: ["true", "false"]
+
+  TaskCpu:
+    Type: Number
+    Description: Fargate CPU units of the migration task
+    AllowedValues: [256, 512, 1024]
+
+  TaskMemory:
+    Type: Number
+    Description: Fargate memory in MiB of the migration task
+    AllowedValues: [512, 1024, 2048]
+
+  CacheNodeType:
+    Type: String
+    Description: ElastiCache node type
+    AllowedPattern: ^cache\.t4g\.[a-z0-9]+$
+
+  # The five mandatory tags also reach the NAT scheduler, whose function tags the gateway it creates.
+  # The same values are in the Tags object of the parameter file (env-type is EnvironmentType).
+  TagTeamOwner:
+    Type: String
+    Description: Value of the team-owner tag
+    MinLength: 1
+
+  TagProjectName:
+    Type: String
+    Description: Value of the project-name tag
+    MinLength: 1
+
+  TagAppName:
+    Type: String
+    Description: Value of the app-name tag
+    MinLength: 1
+
+  TagRepoName:
+    Type: String
+    Description: Value of the repo-name tag (the repository name)
+    MinLength: 1
+
+  # Supplied at deploy time, never in the parameter file.
+  AlertEmail:
+    Type: String
+    Description: Recipient of the alerts topic subscription (GitHub environment secret SUPPORT_EMAIL); empty means no subscription
+    NoEcho: true
+    Default: ""
+    AllowedPattern: ^$|^[^@\s]+@[^@\s]+\.[^@\s]+$
+
+  MigrationImageTag:
+    Type: String
+    Description: Tag of the migration image, migrate-<content hash>; a new value is the only reason an application deploy touches this root
+    AllowedPattern: ^migrate-[A-Za-z0-9._-]+$
+
+Rules:
+  ProdInvariants:
+    RuleCondition: !Equals [!Ref EnvironmentType, prod]
+    Assertions:
+      - Assert: !Equals [!Ref KmsDeletionWindowDays, "30"]
+        AssertDescription: Prod requires KmsDeletionWindowDays 30
+      - Assert: !Contains [["90", "120", "150", "180", "365", "400", "545", "731", "1096", "1827", "2192", "2557", "2922", "3288", "3653"], !Ref LogRetentionDays]
+        AssertDescription: Prod requires LogRetentionDays of at least 90
+      - Assert: !Equals [!Ref EnableFlowLogs, "true"]
+        AssertDescription: Prod requires EnableFlowLogs true
+      - Assert: !Equals [!Ref NatScheduleEnabled, "false"]
+        AssertDescription: Prod requires NatScheduleEnabled false (the NAT stays on)
+      - Assert: !Equals [!Ref DbDeletionProtection, "true"]
+        AssertDescription: Prod requires DbDeletionProtection true
+      - Assert: !Contains [["15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35"], !Ref DbBackupRetentionDays]
+        AssertDescription: Prod requires DbBackupRetentionDays of at least 15
+      - Assert: !Equals [!Ref EnableDbLogExports, "true"]
+        AssertDescription: Prod requires EnableDbLogExports true
+      - Assert: !Equals [!Ref EnableContainerInsights, "true"]
+        AssertDescription: Prod requires EnableContainerInsights true
+      - Assert: !Equals [!Ref EnableXRay, "true"]
+        AssertDescription: Prod requires EnableXRay true
+      - Assert: !Equals [!Ref ForceDestroyData, "false"]
+        AssertDescription: Prod requires ForceDestroyData false
+
+  DevInvariants:
+    RuleCondition: !Equals [!Ref EnvironmentType, dev]
+    Assertions:
+      - Assert: !Equals [!Ref DbDeletionProtection, "false"]
+        AssertDescription: Dev requires DbDeletionProtection false so the environment can be destroyed
+      - Assert: !Equals [!Ref ForceDestroyData, "true"]
+        AssertDescription: Dev requires ForceDestroyData true so the registry can be destroyed
+
+Resources:
+  SecurityStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/security.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        KmsDeletionWindowDays: !Ref KmsDeletionWindowDays
+        AlertEmail: !Ref AlertEmail
+
+  NetworkStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/network.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        VpcCidr: !Ref VpcCidr
+        EnableFlowLogs: !Ref EnableFlowLogs
+        LogRetentionDays: !Ref LogRetentionDays
+
+  SchedulerStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/scheduler.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        NatScheduleEnabled: !Ref NatScheduleEnabled
+        NatOffSchedule: !Ref NatOffSchedule
+        NatOnSchedule: !Ref NatOnSchedule
+        NatTimeZone: !Ref NatTimeZone
+        LogRetentionDays: !Ref LogRetentionDays
+        EnableXRay: !Ref EnableXRay
+        KmsKeyArn: !GetAtt SecurityStack.Outputs.KmsKeyArn
+        DeadLetterQueueArn: !GetAtt SecurityStack.Outputs.DeadLetterQueueArn
+        AlertTopicArn: !GetAtt SecurityStack.Outputs.AlertTopicArn
+        PublicSubnetId: !GetAtt NetworkStack.Outputs.NatPublicSubnetId
+        PrivateRouteTableId: !GetAtt NetworkStack.Outputs.PrivateRouteTableId
+        EipAllocationId: !GetAtt NetworkStack.Outputs.NatEipAllocationId
+        TagTeamOwner: !Ref TagTeamOwner
+        TagProjectName: !Ref TagProjectName
+        TagAppName: !Ref TagAppName
+        TagRepoName: !Ref TagRepoName
+
+  RegistryStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/registry.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        KmsKeyArn: !GetAtt SecurityStack.Outputs.KmsKeyArn
+        ForceDestroyData: !Ref ForceDestroyData
+
+  StorageStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/storage.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        KmsKeyArn: !GetAtt SecurityStack.Outputs.KmsKeyArn
+        IngestProcessedRetentionDays: !Ref IngestProcessedRetentionDays
+        IngestRejectedRetentionDays: !Ref IngestRejectedRetentionDays
+        IngestReportsRetentionDays: !Ref IngestReportsRetentionDays
+
+  DatabaseStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/database.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        KmsKeyArn: !GetAtt SecurityStack.Outputs.KmsKeyArn
+        PrivateSubnetIds: !GetAtt NetworkStack.Outputs.PrivateSubnetIds
+        DbSecurityGroupId: !GetAtt NetworkStack.Outputs.DbSecurityGroupId
+        DbBackupRetentionDays: !Ref DbBackupRetentionDays
+        DbDeletionProtection: !Ref DbDeletionProtection
+        EnableDbLogExports: !Ref EnableDbLogExports
+        LogRetentionDays: !Ref LogRetentionDays
+
+  RotationStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/rotation.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        KmsKeyArn: !GetAtt SecurityStack.Outputs.KmsKeyArn
+        AlertTopicArn: !GetAtt SecurityStack.Outputs.AlertTopicArn
+        DeadLetterQueueArn: !GetAtt SecurityStack.Outputs.DeadLetterQueueArn
+        PrivateSubnetIds: !GetAtt NetworkStack.Outputs.PrivateSubnetIds
+        JobSecurityGroupId: !GetAtt NetworkStack.Outputs.JobSecurityGroupId
+        DbEndpointAddress: !GetAtt DatabaseStack.Outputs.EndpointAddress
+        DbPort: !GetAtt DatabaseStack.Outputs.Port
+        DbName: !GetAtt DatabaseStack.Outputs.DbName
+        MasterSecretArn: !GetAtt DatabaseStack.Outputs.MasterSecretArn
+        MasterSecretNamePrefix: !GetAtt DatabaseStack.Outputs.MasterSecretNamePrefix
+        LogRetentionDays: !Ref LogRetentionDays
+        EnableXRay: !Ref EnableXRay
+        RotationWindowStartHourUtc: !Ref RotationWindowStartHourUtc
+        RotationWindowDuration: !Ref RotationWindowDuration
+
+  ClusterStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/cluster.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        KmsKeyArn: !GetAtt SecurityStack.Outputs.KmsKeyArn
+        EnableContainerInsights: !Ref EnableContainerInsights
+        LogRetentionDays: !Ref LogRetentionDays
+        TaskCpu: !Ref TaskCpu
+        TaskMemory: !Ref TaskMemory
+        MigrationImageTag: !Ref MigrationImageTag
+        MigrateRepositoryUri: !GetAtt RegistryStack.Outputs.RepositoryUriMigrate
+        MigrateRepositoryArn: !GetAtt RegistryStack.Outputs.RepositoryArnMigrate
+        DbEndpointAddress: !GetAtt DatabaseStack.Outputs.EndpointAddress
+        DbPort: !GetAtt DatabaseStack.Outputs.Port
+        DbName: !GetAtt DatabaseStack.Outputs.DbName
+        MasterSecretArn: !GetAtt DatabaseStack.Outputs.MasterSecretArn
+        AppSecretArn: !GetAtt RotationStack.Outputs.AppSecretArn
+        RotationFunctionRoleArn: !GetAtt RotationStack.Outputs.RotationFunctionRoleArn
+
+  CacheStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/cache.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        VpcId: !GetAtt NetworkStack.Outputs.VpcId
+        PrivateSubnetIds: !GetAtt NetworkStack.Outputs.PrivateSubnetIds
+        SvcSecurityGroupId: !GetAtt NetworkStack.Outputs.SvcSecurityGroupId
+        CacheNodeType: !Ref CacheNodeType
+
+Outputs:
+  VpcId:
+    Description: Id of the VPC
+    Value: !GetAtt NetworkStack.Outputs.VpcId
+
+  PublicSubnetIds:
+    Description: Public subnet ids, comma separated
+    Value: !GetAtt NetworkStack.Outputs.PublicSubnetIds
+
+  PrivateSubnetIds:
+    Description: Private subnet ids, comma separated
+    Value: !GetAtt NetworkStack.Outputs.PrivateSubnetIds
+
+  AlbSecurityGroupId:
+    Description: Id of the load balancer security group
+    Value: !GetAtt NetworkStack.Outputs.AlbSecurityGroupId
+
+  SvcSecurityGroupId:
+    Description: Id of the services security group
+    Value: !GetAtt NetworkStack.Outputs.SvcSecurityGroupId
+
+  JobSecurityGroupId:
+    Description: Id of the jobs security group
+    Value: !GetAtt NetworkStack.Outputs.JobSecurityGroupId
+
+  DefaultSecurityGroupId:
+    Description: Default security group of the VPC (locked by the deploy script)
+    Value: !GetAtt NetworkStack.Outputs.DefaultSecurityGroupId
+
+  KmsKeyArn:
+    Description: ARN of the environment key
+    Value: !GetAtt SecurityStack.Outputs.KmsKeyArn
+
+  AlertTopicArn:
+    Description: ARN of the alerts topic
+    Value: !GetAtt SecurityStack.Outputs.AlertTopicArn
+
+  DeadLetterQueueArn:
+    Description: ARN of the dead-letter queue
+    Value: !GetAtt SecurityStack.Outputs.DeadLetterQueueArn
+
+  ClusterArn:
+    Description: ARN of the ECS cluster
+    Value: !GetAtt ClusterStack.Outputs.ClusterArn
+
+  MigrateTaskDefinitionArn:
+    Description: ARN of the migration task definition
+    Value: !GetAtt ClusterStack.Outputs.MigrateTaskDefinitionArn
+
+  RepositoryUriAdd:
+    Description: URI of the add repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriAdd
+
+  RepositoryUriSub:
+    Description: URI of the sub repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriSub
+
+  RepositoryUriMul:
+    Description: URI of the mul repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriMul
+
+  RepositoryUriDiv:
+    Description: URI of the div repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriDiv
+
+  RepositoryUriHistory:
+    Description: URI of the history repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriHistory
+
+  RepositoryUriIngest:
+    Description: URI of the ingest repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriIngest
+
+  DbEndpointAddress:
+    Description: DNS name of the database instance
+    Value: !GetAtt DatabaseStack.Outputs.EndpointAddress
+
+  DbPort:
+    Description: Port of the database instance
+    Value: !GetAtt DatabaseStack.Outputs.Port
+
+  DbName:
+    Description: Name of the database
+    Value: !GetAtt DatabaseStack.Outputs.DbName
+
+  DbInstanceIdentifier:
+    Description: Identifier of the database instance
+    Value: !GetAtt DatabaseStack.Outputs.InstanceIdentifier
+
+  AppSecretArn:
+    Description: ARN of the application secret
+    Value: !GetAtt RotationStack.Outputs.AppSecretArn
+
+  RedisEndpointAddress:
+    Description: Primary Redis endpoint address
+    Value: !GetAtt CacheStack.Outputs.RedisEndpointAddress
+
+  RedisPort:
+    Description: Primary Redis endpoint port
+    Value: !GetAtt CacheStack.Outputs.RedisPort
+
+  IngestBucketName:
+    Description: Name of the ingestion bucket
+    Value: !GetAtt StorageStack.Outputs.IngestBucketName
+
+  IngestBucketArn:
+    Description: ARN of the ingestion bucket
+    Value: !GetAtt StorageStack.Outputs.IngestBucketArn
+
+  NatSchedulerFunctionName:
+    Description: Name of the NAT scheduler function
+    Value: !GetAtt SchedulerStack.Outputs.NatSchedulerFunctionName

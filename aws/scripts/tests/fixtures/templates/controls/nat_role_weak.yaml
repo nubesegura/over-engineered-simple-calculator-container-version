@@ -1,0 +1,55 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Resources:
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Policies:
+        - PolicyName: nat
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Create
+                Effect: Allow
+                Action: ec2:CreateNatGateway
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/team-owner: x
+                    aws:RequestTag/project-name: x
+                    aws:RequestTag/app-name: x
+                    aws:RequestTag/env-type: x
+              - Sid: Tag
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "*"
+              - Sid: Delete
+                Effect: Allow
+                Action: ec2:DeleteNatGateway
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/Name: x
+                    aws:ResourceTag/repo-name: x
+  NatSchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handler.handler
+      Runtime: python3.14
+      CodeUri: .
+  OffSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      State: ENABLED
+      Target:
+        Arn: x
+  OnSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      State: !If [ScheduleEnabled, ENABLED, DISABLED]
+      Target:
+        Arn: x
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+        DeadLetterConfig:
+          Arn: x

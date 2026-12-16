@@ -1,0 +1,446 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Network nested stack of the foundation root: VPC, two public and two private subnets in two zones,
+  internet gateway, route tables, S3 gateway endpoint, NAT Elastic IP, security groups with rules by
+  reference, and the VPC flow log (prod only). The NAT gateway and the private default route are created
+  by the NAT scheduler function; the default security group is locked by a deploy step.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  PermissionsBoundaryName:
+    Type: String
+    Description: Name of the baseline IAM permissions boundary policy attached to every role
+    AllowedPattern: ^iamp-[a-z0-9]+-baseline-boundary-org$
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block of the VPC, a /16 (subnets are /24 slices of it)
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/16$
+
+  EnableFlowLogs:
+    Type: String
+    Description: Create the VPC flow log with its role and log group (prod only)
+    AllowedValues: ["true", "false"]
+
+  LogRetentionDays:
+    Type: Number
+    Description: Retention in days of the flow log group
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  TaskPort:
+    Type: Number
+    Description: Port where the tasks serve HTTPS (load balancer to services)
+    Default: 8443
+    MinValue: 1024
+    MaxValue: 65535
+
+  DatabasePort:
+    Type: Number
+    Description: PostgreSQL port
+    Default: 5432
+
+Conditions:
+  CreateFlowLogs: !Equals [!Ref EnableFlowLogs, "true"]
+
+Resources:
+  # ---------------------------------------------------------
+  # VPC, subnets, internet gateway
+  # ---------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "vpc-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 13, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "snet-${StrippedRegion}-${Context}-ecs-public-a-${EnvironmentType}"
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 13, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "snet-${StrippedRegion}-${Context}-ecs-public-b-${EnvironmentType}"
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [11, !Cidr [!Ref VpcCidr, 13, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "snet-${StrippedRegion}-${Context}-ecs-private-a-${EnvironmentType}"
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [12, !Cidr [!Ref VpcCidr, 13, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "snet-${StrippedRegion}-${Context}-ecs-private-b-${EnvironmentType}"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "igw-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------------------------------------------------------
+  # Route tables
+  # ---------------------------------------------------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "rtb-${StrippedRegion}-${Context}-ecs-public-${EnvironmentType}"
+
+  PublicInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # The private table has no default route here: the NAT scheduler function creates and deletes it
+  # together with the NAT gateway (CloudFormation does not manage routes it did not declare).
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "rtb-${StrippedRegion}-${Context}-ecs-private-${EnvironmentType}"
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Free gateway endpoint (S3 and the ECR image layers). It has no custom policy: if one is ever added
+  # it must allow the regional ECR layer bucket.
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      Tags:
+        - Key: Name
+          Value: !Sub "vpce-${StrippedRegion}-${Context}-ecs-s3-${EnvironmentType}"
+
+  # Fixed address of the NAT gateway; the scheduler function attaches it when it creates the gateway.
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "eip-${StrippedRegion}-${Context}-ecs-nat-${EnvironmentType}"
+
+  # ---------------------------------------------------------
+  # Security groups. A group with an embedded egress rule has no default allow-all egress; rules that
+  # reference another group are separate resources to avoid circular dependencies. The database group has
+  # no usable egress: it carries the loopback placeholder rule that replaces the default one.
+  # ---------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sgp-${StrippedRegion}-${Context}-ecs-alb-${EnvironmentType}"
+      GroupDescription: "Load balancer: HTTPS and HTTP from the internet, egress to the services and the token issuer"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: HTTPS from the internet to the load balancer
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - Description: HTTP from the internet to the load balancer (only redirects to HTTPS)
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Load balancer to the token issuer public keys (JWKS) over HTTPS
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "sgp-${StrippedRegion}-${Context}-ecs-alb-${EnvironmentType}"
+
+  SvcSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sgp-${StrippedRegion}-${Context}-ecs-svc-${EnvironmentType}"
+      GroupDescription: "Services: task port from the load balancer only, egress 443, database and cache"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: HTTPS egress (registry, logs, secrets, topic through the NAT; S3 through the endpoint)
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "sgp-${StrippedRegion}-${Context}-ecs-svc-${EnvironmentType}"
+
+  JobSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sgp-${StrippedRegion}-${Context}-ecs-job-${EnvironmentType}"
+      GroupDescription: "Jobs (ingest, migration, rotation function): no ingress, egress 443 and database"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: HTTPS egress (registry, logs, secrets, topic through the NAT; S3 through the endpoint)
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "sgp-${StrippedRegion}-${Context}-ecs-job-${EnvironmentType}"
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sgp-${StrippedRegion}-${Context}-ecs-db-${EnvironmentType}"
+      GroupDescription: "PostgreSQL: database port only from the services and jobs groups, no usable egress"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: Placeholder that removes the default egress rule (loopback only, no traffic)
+          IpProtocol: "-1"
+          CidrIp: 127.0.0.1/32
+      Tags:
+        - Key: Name
+          Value: !Sub "sgp-${StrippedRegion}-${Context}-ecs-db-${EnvironmentType}"
+
+  AlbToSvcEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      Description: Load balancer to the services on the task port
+      IpProtocol: tcp
+      FromPort: !Ref TaskPort
+      ToPort: !Ref TaskPort
+      DestinationSecurityGroupId: !Ref SvcSecurityGroup
+
+  SvcFromAlbIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SvcSecurityGroup
+      Description: Task port from the load balancer
+      IpProtocol: tcp
+      FromPort: !Ref TaskPort
+      ToPort: !Ref TaskPort
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  SvcToDbEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref SvcSecurityGroup
+      Description: Services to the database
+      IpProtocol: tcp
+      FromPort: !Ref DatabasePort
+      ToPort: !Ref DatabasePort
+      DestinationSecurityGroupId: !Ref DbSecurityGroup
+
+  JobToDbEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref JobSecurityGroup
+      Description: Jobs to the database
+      IpProtocol: tcp
+      FromPort: !Ref DatabasePort
+      ToPort: !Ref DatabasePort
+      DestinationSecurityGroupId: !Ref DbSecurityGroup
+
+  DbFromSvcIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroup
+      Description: PostgreSQL from the services
+      IpProtocol: tcp
+      FromPort: !Ref DatabasePort
+      ToPort: !Ref DatabasePort
+      SourceSecurityGroupId: !Ref SvcSecurityGroup
+
+  DbFromJobIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroup
+      Description: PostgreSQL from the jobs
+      IpProtocol: tcp
+      FromPort: !Ref DatabasePort
+      ToPort: !Ref DatabasePort
+      SourceSecurityGroupId: !Ref JobSecurityGroup
+
+  # ---------------------------------------------------------
+  # VPC flow logs (prod only). The log group keeps the default CloudWatch encryption (team rule).
+  # ---------------------------------------------------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CreateFlowLogs
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-vpc-flow-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Condition: CreateFlowLogs
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-flowlog-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: vpc-flow-logs.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-flowlog-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteFlowLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !GetAtt FlowLogGroup.Arn
+                  - !Sub "${FlowLogGroup.Arn}:*"
+
+  FlowLog:
+    Type: AWS::EC2::FlowLog
+    Condition: CreateFlowLogs
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogDestination: !GetAtt FlowLogGroup.Arn
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      Tags:
+        - Key: Name
+          Value: !Sub "flog-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+
+Outputs:
+  VpcId:
+    Description: Id of the VPC
+    Value: !Ref Vpc
+
+  DefaultSecurityGroupId:
+    Description: Default security group of the VPC (locked by the deploy step)
+    Value: !GetAtt Vpc.DefaultSecurityGroup
+
+  PublicSubnetIds:
+    Description: Public subnet ids, comma separated (zone a first)
+    Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+
+  PrivateSubnetIds:
+    Description: Private subnet ids, comma separated (zone a first)
+    Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+
+  NatPublicSubnetId:
+    Description: Public subnet where the scheduler creates the NAT gateway (zone a)
+    Value: !Ref PublicSubnetA
+
+  PrivateRouteTableId:
+    Description: Private route table (the scheduler owns its default route)
+    Value: !Ref PrivateRouteTable
+
+  NatEipAllocationId:
+    Description: Allocation id of the Elastic IP for the NAT gateway
+    Value: !GetAtt NatEip.AllocationId
+
+  AlbSecurityGroupId:
+    Description: Id of the load balancer security group
+    Value: !Ref AlbSecurityGroup
+
+  SvcSecurityGroupId:
+    Description: Id of the services security group
+    Value: !Ref SvcSecurityGroup
+
+  JobSecurityGroupId:
+    Description: Id of the jobs security group (ingest, migration, rotation function)
+    Value: !Ref JobSecurityGroup
+
+  DbSecurityGroupId:
+    Description: Id of the database security group
+    Value: !Ref DbSecurityGroup

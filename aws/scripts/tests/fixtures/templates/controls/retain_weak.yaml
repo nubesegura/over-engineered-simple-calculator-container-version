@@ -1,0 +1,16 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  KeyDev:
+    Type: AWS::KMS::Key
+    Condition: IsProd
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+  KeyProd:
+    Type: AWS::KMS::Key
+    Condition: IsProd
+    DeletionPolicy: Delete
+  KeyAliasDev:
+    Type: AWS::KMS::Key
+    Condition: IsDev
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete

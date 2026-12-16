@@ -1,0 +1,49 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  IngestRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Targets:
+        - Id: ingest-task
+          Arn: x
+          RetryPolicy:
+            MaximumRetryAttempts: 5
+            MaximumEventAgeInSeconds: 3600
+          EcsParameters:
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                AssignPublicIp: ENABLED
+  TaskFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Targets:
+        - Id: other
+          Arn: x
+  EventsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Policies:
+        - PolicyName: events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Run
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource: "*"
+              - Sid: Pass
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: arn:aws:iam::123456789012:role/x
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Policies:
+        - PolicyName: task
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: arn:aws:s3:::x

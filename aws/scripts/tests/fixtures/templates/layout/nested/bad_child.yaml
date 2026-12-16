@@ -1,0 +1,12 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Required:
+    Type: String
+  Provided:
+    Type: String
+Resources:
+  Topic:
+    Type: AWS::SNS::Topic
+Outputs:
+  Present:
+    Value: !Ref Topic

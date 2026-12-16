@@ -1,0 +1,9 @@
+# Architecture decision records
+
+- [0001 ECS Fargate and RDS PostgreSQL](0001-ecs-fargate-and-rds-postgresql.md)
+- [0002 Token validation at the load balancer](0002-token-validation-at-the-load-balancer.md)
+- [0003 Scheduled NAT gateway](0003-scheduled-nat-gateway.md)
+- [0004 Alternating-user credential rotation](0004-alternating-user-rotation.md)
+- [0005 Self-signed certificates between load balancer and tasks](0005-self-signed-target-certificates.md)
+- [0006 Route 53 weights owned by shared-resources](0006-route-53-weights-owned-by-shared-resources.md)
+- [0007 CloudFormation deployment, Terraform reference](0007-cloudformation-deploy-terraform-reference.md)

@@ -1,0 +1,564 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Alarms nested stack of the app root: CPU, memory and healthy hosts per service, load balancer and target
+  5XX, database storage, connections and CPU, and failed invocations of the ingest rule (21 alarms). Every
+  alarm notifies the alerts topic and states how it treats missing data. The dead-letter queue, NAT scheduler
+  and rotation alarms live in the foundation stacks.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  AlertTopicArn:
+    Type: String
+    Description: ARN of the alerts topic, the action of every alarm
+
+  ClusterArn:
+    Type: String
+    Description: ARN of the ECS cluster (its name is the ClusterName dimension)
+
+  DbInstanceIdentifier:
+    Type: String
+    Description: Identifier of the database instance
+
+  LoadBalancerFullName:
+    Type: String
+    Description: app/<name>/<id> of the load balancer
+
+  IngestRuleName:
+    Type: String
+    Description: Name of the ingest rule
+
+  AlarmServiceCpuPercent:
+    Type: Number
+    Description: Average CPU percent of a service that raises its alarm
+
+  AlarmServiceMemoryPercent:
+    Type: Number
+    Description: Average memory percent of a service that raises its alarm
+
+  AlarmAlb5xxCount:
+    Type: Number
+    Description: Load balancer 5XX responses in 5 minutes that raise the alarm
+
+  AlarmTarget5xxCount:
+    Type: Number
+    Description: Target 5XX responses in 5 minutes above which the alarm is raised
+
+  AlarmDbFreeStorageBytes:
+    Type: Number
+    Description: Free database storage in bytes below which the alarm is raised
+
+  AlarmDbConnections:
+    Type: Number
+    Description: Database connections above which the alarm is raised
+
+  AlarmDbCpuPercent:
+    Type: Number
+    Description: Average database CPU percent that raises the alarm
+
+  ServiceNameAdd:
+    Type: String
+    Description: Name of the add service
+
+  ServiceNameSub:
+    Type: String
+    Description: Name of the sub service
+
+  ServiceNameMul:
+    Type: String
+    Description: Name of the mul service
+
+  ServiceNameDiv:
+    Type: String
+    Description: Name of the div service
+
+  ServiceNameHistory:
+    Type: String
+    Description: Name of the history service
+
+  TargetGroupFullNameAdd:
+    Type: String
+    Description: targetgroup/<name>/<id> of the add target group
+
+  TargetGroupFullNameSub:
+    Type: String
+    Description: targetgroup/<name>/<id> of the sub target group
+
+  TargetGroupFullNameMul:
+    Type: String
+    Description: targetgroup/<name>/<id> of the mul target group
+
+  TargetGroupFullNameDiv:
+    Type: String
+    Description: targetgroup/<name>/<id> of the div target group
+
+  TargetGroupFullNameHistory:
+    Type: String
+    Description: targetgroup/<name>/<id> of the history target group
+
+Resources:
+  # add: a restarting service publishes no CPU or memory datapoints (notBreaching); healthy hosts covers that.
+  ServiceCpuAlarmAdd:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-add-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "CPU utilization of the add service is above ${AlarmServiceCpuPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameAdd
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  ServiceMemoryAlarmAdd:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-add-memory-${EnvironmentType}"
+      AlarmDescription: !Sub "Memory utilization of the add service is above ${AlarmServiceMemoryPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceMemoryPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameAdd
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  HealthyHostsAlarmAdd:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-add-healthy-hosts-${EnvironmentType}"
+      AlarmDescription: "The add target group has no healthy target"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: TargetGroup
+          Value: !Ref TargetGroupFullNameAdd
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # sub: a restarting service publishes no CPU or memory datapoints (notBreaching); healthy hosts covers that.
+  ServiceCpuAlarmSub:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-sub-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "CPU utilization of the sub service is above ${AlarmServiceCpuPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameSub
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  ServiceMemoryAlarmSub:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-sub-memory-${EnvironmentType}"
+      AlarmDescription: !Sub "Memory utilization of the sub service is above ${AlarmServiceMemoryPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceMemoryPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameSub
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  HealthyHostsAlarmSub:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-sub-healthy-hosts-${EnvironmentType}"
+      AlarmDescription: "The sub target group has no healthy target"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: TargetGroup
+          Value: !Ref TargetGroupFullNameSub
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # mul: a restarting service publishes no CPU or memory datapoints (notBreaching); healthy hosts covers that.
+  ServiceCpuAlarmMul:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-mul-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "CPU utilization of the mul service is above ${AlarmServiceCpuPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameMul
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  ServiceMemoryAlarmMul:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-mul-memory-${EnvironmentType}"
+      AlarmDescription: !Sub "Memory utilization of the mul service is above ${AlarmServiceMemoryPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceMemoryPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameMul
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  HealthyHostsAlarmMul:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-mul-healthy-hosts-${EnvironmentType}"
+      AlarmDescription: "The mul target group has no healthy target"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: TargetGroup
+          Value: !Ref TargetGroupFullNameMul
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # div: a restarting service publishes no CPU or memory datapoints (notBreaching); healthy hosts covers that.
+  ServiceCpuAlarmDiv:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-div-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "CPU utilization of the div service is above ${AlarmServiceCpuPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameDiv
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  ServiceMemoryAlarmDiv:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-div-memory-${EnvironmentType}"
+      AlarmDescription: !Sub "Memory utilization of the div service is above ${AlarmServiceMemoryPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceMemoryPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameDiv
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  HealthyHostsAlarmDiv:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-div-healthy-hosts-${EnvironmentType}"
+      AlarmDescription: "The div target group has no healthy target"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: TargetGroup
+          Value: !Ref TargetGroupFullNameDiv
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # history: a restarting service publishes no CPU or memory datapoints (notBreaching); healthy hosts covers that.
+  ServiceCpuAlarmHistory:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-history-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "CPU utilization of the history service is above ${AlarmServiceCpuPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameHistory
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  ServiceMemoryAlarmHistory:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-history-memory-${EnvironmentType}"
+      AlarmDescription: !Sub "Memory utilization of the history service is above ${AlarmServiceMemoryPercent} percent"
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmServiceMemoryPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: ClusterName
+          Value: !Select [1, !Split ["/", !Ref ClusterArn]]
+        - Name: ServiceName
+          Value: !Ref ServiceNameHistory
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  HealthyHostsAlarmHistory:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-history-healthy-hosts-${EnvironmentType}"
+      AlarmDescription: "The history target group has no healthy target"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: TargetGroup
+          Value: !Ref TargetGroupFullNameHistory
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # 5XX alarms: no traffic means no errors (notBreaching).
+  Alb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-alb-5xx-${EnvironmentType}"
+      AlarmDescription: !Sub "The load balancer itself returned at least ${AlarmAlb5xxCount} 5XX responses in 5 minutes"
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref AlarmAlb5xxCount
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  Target5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-target-5xx-${EnvironmentType}"
+      AlarmDescription: !Sub "The services returned more than ${AlarmTarget5xxCount} 5XX responses in 5 minutes"
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref AlarmTarget5xxCount
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref LoadBalancerFullName
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # Database alarms: an instance that stops reporting is a problem (breaching).
+  DbFreeStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-free-storage-${EnvironmentType}"
+      AlarmDescription: !Sub "The database has less than ${AlarmDbFreeStorageBytes} bytes of free storage"
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref AlarmDbFreeStorageBytes
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceIdentifier
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  DbConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-connections-${EnvironmentType}"
+      AlarmDescription: !Sub "The database has more than ${AlarmDbConnections} connections"
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref AlarmDbConnections
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceIdentifier
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "Database CPU utilization is above ${AlarmDbCpuPercent} percent"
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmDbCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref DbInstanceIdentifier
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  # The metric exists only when the rule fires (notBreaching).
+  IngestFailedInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-ingest-failed-invocations-${EnvironmentType}"
+      AlarmDescription: "EventBridge could not start the ingestion task for an uploaded file"
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref IngestRuleName
+      AlarmActions:
+        - !Ref AlertTopicArn

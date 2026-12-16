@@ -1,0 +1,17 @@
+{
+  "Parameters": {
+    "EnvironmentType": "prod",
+    "NatScheduleEnabled": "true",
+    "KmsDeletionWindowDays": "7",
+    "LogRetentionDays": "14",
+    "EnableFlowLogs": "false",
+    "DbDeletionProtection": "false",
+    "DbBackupRetentionDays": "1",
+    "EnableDbLogExports": "false",
+    "EnableContainerInsights": "false",
+    "ForceDestroyData": "true",
+    "EnableXRay": "false",
+    "WebOrigin": "*",
+    "AlbDeletionProtection": "false"
+  }
+}

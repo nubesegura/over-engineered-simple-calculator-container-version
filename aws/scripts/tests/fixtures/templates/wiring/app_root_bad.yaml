@@ -1,0 +1,22 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  EnvironmentType:
+    Type: String
+  ImageTag:
+    Type: String
+  Phantom:
+    Type: String
+  SvcSecurityGroupId:
+    Type: String
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+  DbPort:
+    Type: String
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  ApiCertificateArn:
+    Type: String
+  WebAclArn:
+    Type: String
+    Default: ""
+Resources: {}

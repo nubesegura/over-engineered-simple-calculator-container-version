@@ -1,0 +1,222 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Storage nested stack of the foundation root: the CSV ingestion bucket, the only bucket of this
+  repository, with its policy. The bucket is declared twice (dev: Delete, prod: Retain) because
+  DeletionPolicy takes literal values only; Destroy DEV empties the dev bucket first.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  KmsKeyArn:
+    Type: String
+    Description: ARN of the environment key (bucket encryption)
+
+  IngestProcessedRetentionDays:
+    Type: Number
+    Description: Days before objects under processed/ expire
+    MinValue: 1
+
+  IngestRejectedRetentionDays:
+    Type: Number
+    Description: Days before objects under rejected/ expire
+    MinValue: 1
+
+  IngestReportsRetentionDays:
+    Type: Number
+    Description: Days before objects under reports/ expire
+    MinValue: 1
+
+  NoncurrentRetentionDays:
+    Type: Number
+    Description: Days before noncurrent object versions expire
+    Default: 30
+    MinValue: 1
+
+Conditions:
+  IsProd: !Equals [!Ref EnvironmentType, prod]
+  IsDev: !Equals [!Ref EnvironmentType, dev]
+
+Resources:
+  IngestBucketDev:
+    Type: AWS::S3::Bucket
+    Condition: IsDev
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "bckt-${StrippedRegion}-${Context}-ecs-ingest-${AWS::AccountId}-${EnvironmentType}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref KmsKeyArn
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-processed
+            Status: Enabled
+            Prefix: processed/
+            ExpirationInDays: !Ref IngestProcessedRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: expire-rejected
+            Status: Enabled
+            Prefix: rejected/
+            ExpirationInDays: !Ref IngestRejectedRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: expire-reports
+            Status: Enabled
+            Prefix: reports/
+            ExpirationInDays: !Ref IngestReportsRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # incoming/ objects are moved by the ingest task: clean old versions only.
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # Object created events go to EventBridge; the ingest rule filters incoming/*.csv.
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  IngestBucketProd:
+    Type: AWS::S3::Bucket
+    Condition: IsProd
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "bckt-${StrippedRegion}-${Context}-ecs-ingest-${AWS::AccountId}-${EnvironmentType}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref KmsKeyArn
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-processed
+            Status: Enabled
+            Prefix: processed/
+            ExpirationInDays: !Ref IngestProcessedRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: expire-rejected
+            Status: Enabled
+            Prefix: rejected/
+            ExpirationInDays: !Ref IngestRejectedRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: expire-reports
+            Status: Enabled
+            Prefix: reports/
+            ExpirationInDays: !Ref IngestReportsRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # incoming/ objects are moved by the ingest task: clean old versions only.
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # Object created events go to EventBridge; the ingest rule filters incoming/*.csv.
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  # TLS only (S3-13) and an explicit allow for the Macie service-linked role (S3-18). The role is matched
+  # through aws:PrincipalArn under the account principal, so the policy is accepted whether or not Macie is
+  # enabled in the account (a named role principal must exist) and stays non-public.
+  IngestBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !If [IsProd, !Ref IngestBucketProd, !Ref IngestBucketDev]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal:
+              AWS: "*"
+            Action: s3:*
+            Resource:
+              - !If [IsProd, !GetAtt IngestBucketProd.Arn, !GetAtt IngestBucketDev.Arn]
+              - !Sub
+                - "${BucketArn}/*"
+                - BucketArn: !If [IsProd, !GetAtt IngestBucketProd.Arn, !GetAtt IngestBucketDev.Arn]
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowMacieServiceLinkedRole
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !If [IsProd, !GetAtt IngestBucketProd.Arn, !GetAtt IngestBucketDev.Arn]
+              - !Sub
+                - "${BucketArn}/*"
+                - BucketArn: !If [IsProd, !GetAtt IngestBucketProd.Arn, !GetAtt IngestBucketDev.Arn]
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/macie.amazonaws.com/AWSServiceRoleForAmazonMacie"
+
+Outputs:
+  IngestBucketName:
+    Description: Name of the ingestion bucket
+    Value: !If [IsProd, !Ref IngestBucketProd, !Ref IngestBucketDev]
+
+  IngestBucketArn:
+    Description: ARN of the ingestion bucket
+    Value: !If [IsProd, !GetAtt IngestBucketProd.Arn, !GetAtt IngestBucketDev.Arn]

@@ -1,0 +1,8 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::LanguageExtensions
+Resources:
+  Fn::ForEach::Services:
+    - Svc
+    - [add, sub]
+    - Queue${Svc}:
+        Type: AWS::SQS::Queue

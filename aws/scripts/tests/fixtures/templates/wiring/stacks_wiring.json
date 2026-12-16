@@ -1,0 +1,13 @@
+{
+  "roots": {
+    "foundation": {
+      "outputs": ["VpcId", "SvcSecurityGroupId", "PrivateSubnetIds", "DbPort", "Orphan", "DefaultSecurityGroupId"]
+    },
+    "app": {"runtimeParameters": ["ImageTag"]}
+  },
+  "certificateParameter": {"dev": "/oecalc/dev/api-certificate-arn", "prod": "/oecalc/prod/api-certificate-arn"},
+  "apiContractParameters": {
+    "dev": ["/oecalc/dev/api-backends/ecs/dns-name", "/oecalc/dev/api-backends/ecs/hosted-zone-id"],
+    "prod": ["/oecalc/prod/api-backends/ecs/dns-name", "/oecalc/prod/api-backends/ecs/hosted-zone-id"]
+  }
+}

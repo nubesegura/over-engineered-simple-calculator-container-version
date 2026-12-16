@@ -1,0 +1,14 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Topic:
+    Type: String
+Resources:
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      KmsMasterKeyId: !ImportValue shared-key
+Outputs:
+  QueueArn:
+    Value: !GetAtt Queue.Arn
+    Export:
+      Name: queue-arn

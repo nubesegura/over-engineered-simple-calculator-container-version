@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Cache nested stack of the foundation root: ElastiCache subnet group, the cache security group (Redis
+  port from the services group only, no usable egress) with the matching services egress rule, and the
+  single-node Redis OSS replication group with encryption at rest and in transit.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the cache security group
+
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets of both zones (comma separated)
+
+  SvcSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Services security group, the only client of the cache
+
+  CacheNodeType:
+    Type: String
+    Description: ElastiCache node type
+    Default: cache.t4g.micro
+    AllowedPattern: ^cache\.t4g\.[a-z0-9]+$
+
+  CacheEngineVersion:
+    Type: String
+    Description: Redis OSS engine version
+    Default: "7.1"
+    AllowedPattern: ^7\.[0-9]+$
+
+  CachePort:
+    Type: Number
+    Description: Port for Redis client connections
+    Default: 6379
+
+Resources:
+  SubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      CacheSubnetGroupName: !Sub "csng-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+      Description: Private subnets of both zones for the calculator cache
+      SubnetIds: !Ref PrivateSubnetIds
+
+  CacheSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "sgp-${StrippedRegion}-${Context}-ecs-cache-${EnvironmentType}"
+      GroupDescription: "Cache: Redis port only from the services group, no usable egress"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: Redis from the services group
+          IpProtocol: tcp
+          FromPort: !Ref CachePort
+          ToPort: !Ref CachePort
+          SourceSecurityGroupId: !Ref SvcSecurityGroupId
+      SecurityGroupEgress:
+        - Description: Placeholder that removes the default egress rule (loopback only, no traffic)
+          IpProtocol: "-1"
+          CidrIp: 127.0.0.1/32
+      Tags:
+        - Key: Name
+          Value: !Sub "sgp-${StrippedRegion}-${Context}-ecs-cache-${EnvironmentType}"
+
+  SvcToCacheEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref SvcSecurityGroupId
+      Description: Services to the cache
+      IpProtocol: tcp
+      FromPort: !Ref CachePort
+      ToPort: !Ref CachePort
+      DestinationSecurityGroupId: !Ref CacheSecurityGroup
+
+  # Encryption at rest uses the service default key (no customer managed key). One node, no failover.
+  ReplicationGroup:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: !Sub "ecc-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+      ReplicationGroupDescription: Read cache of the calculator results (derived data only)
+      Engine: redis
+      EngineVersion: !Ref CacheEngineVersion
+      CacheNodeType: !Ref CacheNodeType
+      Port: !Ref CachePort
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      MultiAZEnabled: false
+      AutoMinorVersionUpgrade: true
+      CacheSubnetGroupName: !Ref SubnetGroup
+      SecurityGroupIds:
+        - !Ref CacheSecurityGroup
+      AtRestEncryptionEnabled: true
+      TransitEncryptionEnabled: true
+
+Outputs:
+  RedisEndpointAddress:
+    Description: Primary Redis endpoint address
+    Value: !GetAtt ReplicationGroup.PrimaryEndPoint.Address
+
+  RedisPort:
+    Description: Primary Redis endpoint port
+    Value: !GetAtt ReplicationGroup.PrimaryEndPoint.Port

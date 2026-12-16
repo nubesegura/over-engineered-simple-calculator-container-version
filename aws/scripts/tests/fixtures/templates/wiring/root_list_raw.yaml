@@ -1,0 +1,12 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+Resources:
+  ChildStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: nested/plain_child.yaml
+      Parameters:
+        Subnets: !Ref PrivateSubnetIds
+        Joined: !Join [",", !Ref PrivateSubnetIds]

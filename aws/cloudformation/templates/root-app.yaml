@@ -1,0 +1,374 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  App root stack of the calculator container backend: edge (load balancer and JWT rules), five Fargate
+  services, CSV ingestion and alarms as nested stacks. It consumes the foundation root outputs as typed
+  parameters read by the deploy script (no exports, no cross-stack references) and changes with every
+  application deploy.
+
+# TemplateURL holds local paths on purpose: sam package uploads the children and rewrites them.
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002
+
+Parameters:
+  # ---- Static values of the environment (parameters/<env>-us-east-2.json) ----
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  PermissionsBoundaryName:
+    Type: String
+    Description: Name of the baseline IAM permissions boundary policy attached to every role
+    AllowedPattern: ^iamp-[a-z0-9]+-baseline-boundary-org$
+
+  LogRetentionDays:
+    Type: Number
+    Description: Retention in days of the log groups (14 in dev, 90 in prod)
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  TaskCpu:
+    Type: Number
+    Description: Fargate CPU units of each service and ingest task
+    AllowedValues: [256, 512, 1024]
+
+  TaskMemory:
+    Type: Number
+    Description: Fargate memory in MiB of each service and ingest task
+    AllowedValues: [512, 1024, 2048]
+
+  WebOrigin:
+    Type: String
+    Description: Origin of the web page, the only CORS origin the services answer with (no wildcard in prod)
+    AllowedPattern: ^(\*|https://[A-Za-z0-9.-]+)$
+
+  AlbDeletionProtection:
+    Type: String
+    Description: Deletion protection of the load balancer (true in prod)
+    AllowedValues: ["true", "false"]
+
+  ApiCertificateArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: Name of the SSM parameter that holds the API certificate ARN (/oecalc/<env>/api-certificate-arn, shared-resources); CloudFormation resolves its value
+
+  AlarmServiceCpuPercent:
+    Type: Number
+    Description: Average CPU percent of a service that raises its alarm
+
+  AlarmServiceMemoryPercent:
+    Type: Number
+    Description: Average memory percent of a service that raises its alarm
+
+  AlarmAlb5xxCount:
+    Type: Number
+    Description: Load balancer 5XX responses in 5 minutes that raise the alarm
+
+  AlarmTarget5xxCount:
+    Type: Number
+    Description: Target 5XX responses in 5 minutes above which the alarm is raised
+
+  AlarmDbFreeStorageBytes:
+    Type: Number
+    Description: Free database storage in bytes below which the alarm is raised
+
+  AlarmDbConnections:
+    Type: Number
+    Description: Database connections above which the alarm is raised
+
+  AlarmDbCpuPercent:
+    Type: Number
+    Description: Average database CPU percent that raises the alarm
+
+  # The value is also in the Tags object of the parameter file (repo-name).
+  TagRepoName:
+    Type: String
+    Description: Value of the repo-name tag (the repository name); it prefixes the access log objects
+    MinLength: 1
+
+  # ---- Supplied at deploy time, never in the parameter file ----
+  ImageTag:
+    Type: String
+    Description: Image tag (the commit SHA) of every service and ingest task definition
+    AllowedPattern: ^[A-Za-z0-9._-]+$
+
+  CognitoUserPoolId:
+    Type: String
+    Description: Cognito user pool whose ID tokens the load balancer verifies (GitHub environment variable)
+    AllowedPattern: ^[a-z]{2}-[a-z]+-[0-9]_[A-Za-z0-9]+$
+
+  CognitoAppClientId:
+    Type: String
+    Description: Cognito app client id expected in the aud claim (GitHub environment variable)
+    MinLength: 1
+
+  WebAclArn:
+    Type: String
+    Description: ARN of the regional web ACL of the account add-ons; empty means no association (prod, after the add-ons publish one)
+    Default: ""
+    AllowedPattern: ^$|^arn:aws[a-z-]*:wafv2:[a-z0-9-]+:[0-9]{12}:regional/webacl/.+$
+
+  AlbAccessLogsBucketSsmName:
+    Type: String
+    Description: Name of the SSM parameter that holds the account log bucket of the load balancers; empty means access logs off
+    Default: ""
+    AllowedPattern: ^$|^/[A-Za-z0-9_./-]+$
+
+  # ---- Foundation root outputs (same names), read by the deploy script and passed as typed parameters ----
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Foundation output VpcId
+
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Foundation output PublicSubnetIds (comma separated)
+
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Foundation output PrivateSubnetIds (comma separated)
+
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Foundation output AlbSecurityGroupId
+
+  SvcSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Foundation output SvcSecurityGroupId
+
+  JobSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Foundation output JobSecurityGroupId
+
+  KmsKeyArn:
+    Type: String
+    Description: Foundation output KmsKeyArn
+
+  AlertTopicArn:
+    Type: String
+    Description: Foundation output AlertTopicArn
+
+  DeadLetterQueueArn:
+    Type: String
+    Description: Foundation output DeadLetterQueueArn
+
+  ClusterArn:
+    Type: String
+    Description: Foundation output ClusterArn
+
+  RepositoryUriAdd:
+    Type: String
+    Description: Foundation output RepositoryUriAdd
+
+  RepositoryUriSub:
+    Type: String
+    Description: Foundation output RepositoryUriSub
+
+  RepositoryUriMul:
+    Type: String
+    Description: Foundation output RepositoryUriMul
+
+  RepositoryUriDiv:
+    Type: String
+    Description: Foundation output RepositoryUriDiv
+
+  RepositoryUriHistory:
+    Type: String
+    Description: Foundation output RepositoryUriHistory
+
+  RepositoryUriIngest:
+    Type: String
+    Description: Foundation output RepositoryUriIngest
+
+  DbEndpointAddress:
+    Type: String
+    Description: Foundation output DbEndpointAddress
+
+  DbPort:
+    Type: Number
+    Description: Foundation output DbPort
+
+  DbName:
+    Type: String
+    Description: Foundation output DbName
+
+  DbInstanceIdentifier:
+    Type: String
+    Description: Foundation output DbInstanceIdentifier
+
+  AppSecretArn:
+    Type: String
+    Description: Foundation output AppSecretArn
+
+  RedisEndpointAddress:
+    Type: String
+    Description: Foundation output RedisEndpointAddress
+
+  RedisPort:
+    Type: Number
+    Description: Foundation output RedisPort
+
+  IngestBucketName:
+    Type: String
+    Description: Foundation output IngestBucketName
+
+  IngestBucketArn:
+    Type: String
+    Description: Foundation output IngestBucketArn
+
+Rules:
+  ProdInvariants:
+    RuleCondition: !Equals [!Ref EnvironmentType, prod]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref WebOrigin, "*"]]
+        AssertDescription: Prod forbids the wildcard CORS origin
+      - Assert: !Equals [!Ref AlbDeletionProtection, "true"]
+        AssertDescription: Prod requires AlbDeletionProtection true
+      - Assert: !Contains [["90", "120", "150", "180", "365", "400", "545", "731", "1096", "1827", "2192", "2557", "2922", "3288", "3653"], !Ref LogRetentionDays]
+        AssertDescription: Prod requires LogRetentionDays of at least 90
+
+  DevInvariants:
+    RuleCondition: !Equals [!Ref EnvironmentType, dev]
+    Assertions:
+      - Assert: !Equals [!Ref AlbDeletionProtection, "false"]
+        AssertDescription: Dev requires AlbDeletionProtection false so the environment can be destroyed
+      - Assert: !Equals [!Ref WebAclArn, ""]
+        AssertDescription: Dev has no web ACL association
+
+Resources:
+  EdgeStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/edge.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        VpcId: !Ref VpcId
+        PublicSubnetIds: !Join [",", !Ref PublicSubnetIds]
+        AlbSecurityGroupId: !Ref AlbSecurityGroupId
+        ApiCertificateArn: !Ref ApiCertificateArn
+        CognitoUserPoolId: !Ref CognitoUserPoolId
+        CognitoAppClientId: !Ref CognitoAppClientId
+        AlbDeletionProtection: !Ref AlbDeletionProtection
+        WebAclArn: !Ref WebAclArn
+        AlbAccessLogsBucketSsmName: !Ref AlbAccessLogsBucketSsmName
+        TagRepoName: !Ref TagRepoName
+
+  ServicesStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/services.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        LogRetentionDays: !Ref LogRetentionDays
+        TaskCpu: !Ref TaskCpu
+        TaskMemory: !Ref TaskMemory
+        ImageTag: !Ref ImageTag
+        WebOrigin: !Ref WebOrigin
+        ClusterArn: !Ref ClusterArn
+        PrivateSubnetIds: !Join [",", !Ref PrivateSubnetIds]
+        SvcSecurityGroupId: !Ref SvcSecurityGroupId
+        KmsKeyArn: !Ref KmsKeyArn
+        AlertTopicArn: !Ref AlertTopicArn
+        AppSecretArn: !Ref AppSecretArn
+        DbEndpointAddress: !Ref DbEndpointAddress
+        DbPort: !Ref DbPort
+        DbName: !Ref DbName
+        RedisEndpointAddress: !Ref RedisEndpointAddress
+        RedisPort: !Ref RedisPort
+        RepositoryUriAdd: !Ref RepositoryUriAdd
+        RepositoryUriSub: !Ref RepositoryUriSub
+        RepositoryUriMul: !Ref RepositoryUriMul
+        RepositoryUriDiv: !Ref RepositoryUriDiv
+        RepositoryUriHistory: !Ref RepositoryUriHistory
+        TargetGroupArnAdd: !GetAtt EdgeStack.Outputs.TargetGroupArnAdd
+        TargetGroupArnSub: !GetAtt EdgeStack.Outputs.TargetGroupArnSub
+        TargetGroupArnMul: !GetAtt EdgeStack.Outputs.TargetGroupArnMul
+        TargetGroupArnDiv: !GetAtt EdgeStack.Outputs.TargetGroupArnDiv
+        TargetGroupArnHistory: !GetAtt EdgeStack.Outputs.TargetGroupArnHistory
+
+  IngestionStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/ingestion.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        LogRetentionDays: !Ref LogRetentionDays
+        TaskCpu: !Ref TaskCpu
+        TaskMemory: !Ref TaskMemory
+        ImageTag: !Ref ImageTag
+        WebOrigin: !Ref WebOrigin
+        ClusterArn: !Ref ClusterArn
+        PrivateSubnetIds: !Join [",", !Ref PrivateSubnetIds]
+        JobSecurityGroupId: !Ref JobSecurityGroupId
+        KmsKeyArn: !Ref KmsKeyArn
+        AlertTopicArn: !Ref AlertTopicArn
+        DeadLetterQueueArn: !Ref DeadLetterQueueArn
+        AppSecretArn: !Ref AppSecretArn
+        DbEndpointAddress: !Ref DbEndpointAddress
+        DbPort: !Ref DbPort
+        DbName: !Ref DbName
+        RepositoryUriIngest: !Ref RepositoryUriIngest
+        IngestBucketName: !Ref IngestBucketName
+        IngestBucketArn: !Ref IngestBucketArn
+
+  AlarmsStack:
+    Type: AWS::CloudFormation::Stack
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/alarms.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        AlertTopicArn: !Ref AlertTopicArn
+        ClusterArn: !Ref ClusterArn
+        DbInstanceIdentifier: !Ref DbInstanceIdentifier
+        LoadBalancerFullName: !GetAtt EdgeStack.Outputs.LoadBalancerFullName
+        IngestRuleName: !GetAtt IngestionStack.Outputs.IngestRuleName
+        AlarmServiceCpuPercent: !Ref AlarmServiceCpuPercent
+        AlarmServiceMemoryPercent: !Ref AlarmServiceMemoryPercent
+        AlarmAlb5xxCount: !Ref AlarmAlb5xxCount
+        AlarmTarget5xxCount: !Ref AlarmTarget5xxCount
+        AlarmDbFreeStorageBytes: !Ref AlarmDbFreeStorageBytes
+        AlarmDbConnections: !Ref AlarmDbConnections
+        AlarmDbCpuPercent: !Ref AlarmDbCpuPercent
+        ServiceNameAdd: !GetAtt ServicesStack.Outputs.ServiceNameAdd
+        ServiceNameSub: !GetAtt ServicesStack.Outputs.ServiceNameSub
+        ServiceNameMul: !GetAtt ServicesStack.Outputs.ServiceNameMul
+        ServiceNameDiv: !GetAtt ServicesStack.Outputs.ServiceNameDiv
+        ServiceNameHistory: !GetAtt ServicesStack.Outputs.ServiceNameHistory
+        TargetGroupFullNameAdd: !GetAtt EdgeStack.Outputs.TargetGroupFullNameAdd
+        TargetGroupFullNameSub: !GetAtt EdgeStack.Outputs.TargetGroupFullNameSub
+        TargetGroupFullNameMul: !GetAtt EdgeStack.Outputs.TargetGroupFullNameMul
+        TargetGroupFullNameDiv: !GetAtt EdgeStack.Outputs.TargetGroupFullNameDiv
+        TargetGroupFullNameHistory: !GetAtt EdgeStack.Outputs.TargetGroupFullNameHistory
+
+Outputs:
+  LoadBalancerDnsName:
+    Description: DNS name of the load balancer (smoke test target)
+    Value: !GetAtt EdgeStack.Outputs.LoadBalancerDnsName

@@ -1,0 +1,8 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  DnsNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${Context}/${EnvironmentType}/api-backends/container/dns-name"
+      Type: String
+      Value: x

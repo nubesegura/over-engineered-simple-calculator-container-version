@@ -1,0 +1,22 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  BadName:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/oecalc/${EnvironmentType}/ecs/add"
+      RetentionInDays: 14
+  NoRetention:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+  Encrypted:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+      RetentionInDays: 14
+      KmsKeyId: x
+  Good:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+      RetentionInDays: 14

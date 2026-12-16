@@ -1,0 +1,17 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  ServiceCpuAlarmAdd:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      AlarmActions:
+        - !Ref OtherTopic
+  HealthyHostsAlarmAdd:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopicArn

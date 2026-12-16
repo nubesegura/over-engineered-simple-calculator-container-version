@@ -1,0 +1,13 @@
+{
+  "description": "Root change set of the foundation root: a changed CIDR would replace a subnet and remove the old one; the guard must refuse.",
+  "root": [
+    {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "NetworkStack", "ResourceType": "AWS::CloudFormation::Stack", "Replacement": "False", "ChangeSetId": "nested-network"}}
+  ],
+  "nested": {
+    "nested-network": [
+      {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "PrivateSubnetA", "ResourceType": "AWS::EC2::Subnet", "Replacement": "True"}},
+      {"Type": "Resource", "ResourceChange": {"Action": "Remove", "LogicalResourceId": "SvcSecurityGroup", "ResourceType": "AWS::EC2::SecurityGroup"}},
+      {"Type": "Resource", "ResourceChange": {"Action": "Add", "LogicalResourceId": "Endpoint", "ResourceType": "AWS::EC2::VPCEndpoint"}}
+    ]
+  }
+}

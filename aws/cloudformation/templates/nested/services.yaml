@@ -1,0 +1,1142 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Services nested stack of the app root: five explicit Fargate services (add, sub, mul, div, history), each
+  with its log group, execution role, task role, ARM64 task definition and service behind its target group.
+  Circuit breaker with rollback on every service; tasks run in the private subnets without a public address.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  PermissionsBoundaryName:
+    Type: String
+    Description: Name of the baseline IAM permissions boundary policy attached to every role
+    AllowedPattern: ^iamp-[a-z0-9]+-baseline-boundary-org$
+
+  LogRetentionDays:
+    Type: Number
+    Description: Retention in days of the log groups (14 in dev, 90 in prod)
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  TaskCpu:
+    Type: Number
+    Description: Fargate CPU units of each task
+    AllowedValues: [256, 512, 1024]
+
+  TaskMemory:
+    Type: Number
+    Description: Fargate memory in MiB of each task
+    AllowedValues: [512, 1024, 2048]
+
+  ImageTag:
+    Type: String
+    Description: Image tag (the commit SHA) of every service task definition
+    AllowedPattern: ^[A-Za-z0-9._-]+$
+
+  WebOrigin:
+    Type: String
+    Description: Origin of the web page, the only CORS origin the services answer with
+    AllowedPattern: ^(\*|https://[A-Za-z0-9.-]+)$
+
+  ContainerPort:
+    Type: Number
+    Description: HTTPS port of the containers; it must match the security group rules of the foundation
+    Default: 8443
+
+  HealthCheckGracePeriodSeconds:
+    Type: Number
+    Description: Seconds the service ignores failing load balancer health checks after a task starts
+    Default: 60
+
+  ClusterArn:
+    Type: String
+    Description: ARN of the ECS cluster
+
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets of both zones (comma separated)
+
+  SvcSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group of the services
+
+  KmsKeyArn:
+    Type: String
+    Description: ARN of the environment key (secret reads and topic publishing go through it)
+
+  AlertTopicArn:
+    Type: String
+    Description: ARN of the alerts topic
+
+  AppSecretArn:
+    Type: String
+    Description: ARN of the application secret
+
+  DbEndpointAddress:
+    Type: String
+    Description: DNS name of the database instance
+
+  DbPort:
+    Type: Number
+    Description: Port of the database instance
+
+  DbName:
+    Type: String
+    Description: Name of the database
+
+  RedisEndpointAddress:
+    Type: String
+    Description: Primary endpoint address of the cache
+
+  RedisPort:
+    Type: Number
+    Description: Primary endpoint port of the cache
+
+  RepositoryUriAdd:
+    Type: String
+    Description: URI of the add image repository
+
+  RepositoryUriSub:
+    Type: String
+    Description: URI of the sub image repository
+
+  RepositoryUriMul:
+    Type: String
+    Description: URI of the mul image repository
+
+  RepositoryUriDiv:
+    Type: String
+    Description: URI of the div image repository
+
+  RepositoryUriHistory:
+    Type: String
+    Description: URI of the history image repository
+
+  TargetGroupArnAdd:
+    Type: String
+    Description: ARN of the add target group
+
+  TargetGroupArnSub:
+    Type: String
+    Description: ARN of the sub target group
+
+  TargetGroupArnMul:
+    Type: String
+    Description: ARN of the mul target group
+
+  TargetGroupArnDiv:
+    Type: String
+    Description: ARN of the div target group
+
+  TargetGroupArnHistory:
+    Type: String
+    Description: ARN of the history target group
+
+Resources:
+  # ---------------------------------------------------------
+  # add
+  # ---------------------------------------------------------
+  LogGroupAdd:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Execution role: pulls its own image and writes its own log group, nothing else.
+  ExecRoleAdd:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-add-exec-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-add-exec-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${LogGroupAdd.Arn}:*"
+
+  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  TaskRoleAdd:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-add-task-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-add-task-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadApplicationSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+              - Sid: DecryptSecretWithEnvironmentKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - Sid: PublishAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopicArn
+              - Sid: UseEnvironmentKeyForAlerts
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sns.${AWS::Region}.amazonaws.com"
+
+  TaskDefinitionAdd:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "ecst-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecRoleAdd.Arn
+      TaskRoleArn: !GetAtt TaskRoleAdd.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: ARM64
+      # Ephemeral scratch space (the TLS material is kept in /dev/shm): the only writable paths.
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: add
+          Image: !Sub "${RepositoryUriAdd}:${ImageTag}"
+          Essential: true
+          Privileged: false
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+              ReadOnly: false
+          # References and addresses only: the secret value is read by the task at run time.
+          Environment:
+            - Name: ENVIRONMENT
+              Value: !Ref EnvironmentType
+            - Name: SERVICE_NAME
+              Value: add
+            - Name: APP_SECRET_ARN
+              Value: !Ref AppSecretArn
+            - Name: DB_HOST
+              Value: !Ref DbEndpointAddress
+            - Name: DB_PORT
+              Value: !Ref DbPort
+            - Name: DB_NAME
+              Value: !Ref DbName
+            - Name: ALERT_TOPIC_ARN
+              Value: !Ref AlertTopicArn
+            - Name: CORS_ALLOWED_ORIGIN
+              Value: !Ref WebOrigin
+            - Name: TLS_DIRECTORY
+              Value: /dev/shm
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpointAddress
+            - Name: REDIS_PORT
+              Value: !Ref RedisPort
+            - Name: REDIS_TLS
+              Value: "true"
+          # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupAdd
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: add
+              mode: non-blocking
+              max-buffer-size: 25m
+
+  ServiceAdd:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref TaskDefinitionAdd
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref SvcSecurityGroupId
+      LoadBalancers:
+        - TargetGroupArn: !Ref TargetGroupArnAdd
+          ContainerName: add
+          ContainerPort: !Ref ContainerPort
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+  # ---------------------------------------------------------
+  # sub
+  # ---------------------------------------------------------
+  LogGroupSub:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Execution role: pulls its own image and writes its own log group, nothing else.
+  ExecRoleSub:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-sub-exec-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-sub-exec-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${LogGroupSub.Arn}:*"
+
+  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  TaskRoleSub:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-sub-task-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-sub-task-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadApplicationSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+              - Sid: DecryptSecretWithEnvironmentKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - Sid: PublishAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopicArn
+              - Sid: UseEnvironmentKeyForAlerts
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sns.${AWS::Region}.amazonaws.com"
+
+  TaskDefinitionSub:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "ecst-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecRoleSub.Arn
+      TaskRoleArn: !GetAtt TaskRoleSub.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: ARM64
+      # Ephemeral scratch space (the TLS material is kept in /dev/shm): the only writable paths.
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: sub
+          Image: !Sub "${RepositoryUriSub}:${ImageTag}"
+          Essential: true
+          Privileged: false
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+              ReadOnly: false
+          # References and addresses only: the secret value is read by the task at run time.
+          Environment:
+            - Name: ENVIRONMENT
+              Value: !Ref EnvironmentType
+            - Name: SERVICE_NAME
+              Value: sub
+            - Name: APP_SECRET_ARN
+              Value: !Ref AppSecretArn
+            - Name: DB_HOST
+              Value: !Ref DbEndpointAddress
+            - Name: DB_PORT
+              Value: !Ref DbPort
+            - Name: DB_NAME
+              Value: !Ref DbName
+            - Name: ALERT_TOPIC_ARN
+              Value: !Ref AlertTopicArn
+            - Name: CORS_ALLOWED_ORIGIN
+              Value: !Ref WebOrigin
+            - Name: TLS_DIRECTORY
+              Value: /dev/shm
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpointAddress
+            - Name: REDIS_PORT
+              Value: !Ref RedisPort
+            - Name: REDIS_TLS
+              Value: "true"
+          # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupSub
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: sub
+              mode: non-blocking
+              max-buffer-size: 25m
+
+  ServiceSub:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref TaskDefinitionSub
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref SvcSecurityGroupId
+      LoadBalancers:
+        - TargetGroupArn: !Ref TargetGroupArnSub
+          ContainerName: sub
+          ContainerPort: !Ref ContainerPort
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+  # ---------------------------------------------------------
+  # mul
+  # ---------------------------------------------------------
+  LogGroupMul:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Execution role: pulls its own image and writes its own log group, nothing else.
+  ExecRoleMul:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-mul-exec-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-mul-exec-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${LogGroupMul.Arn}:*"
+
+  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  TaskRoleMul:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-mul-task-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-mul-task-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadApplicationSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+              - Sid: DecryptSecretWithEnvironmentKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - Sid: PublishAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopicArn
+              - Sid: UseEnvironmentKeyForAlerts
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sns.${AWS::Region}.amazonaws.com"
+
+  TaskDefinitionMul:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "ecst-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecRoleMul.Arn
+      TaskRoleArn: !GetAtt TaskRoleMul.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: ARM64
+      # Ephemeral scratch space (the TLS material is kept in /dev/shm): the only writable paths.
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: mul
+          Image: !Sub "${RepositoryUriMul}:${ImageTag}"
+          Essential: true
+          Privileged: false
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+              ReadOnly: false
+          # References and addresses only: the secret value is read by the task at run time.
+          Environment:
+            - Name: ENVIRONMENT
+              Value: !Ref EnvironmentType
+            - Name: SERVICE_NAME
+              Value: mul
+            - Name: APP_SECRET_ARN
+              Value: !Ref AppSecretArn
+            - Name: DB_HOST
+              Value: !Ref DbEndpointAddress
+            - Name: DB_PORT
+              Value: !Ref DbPort
+            - Name: DB_NAME
+              Value: !Ref DbName
+            - Name: ALERT_TOPIC_ARN
+              Value: !Ref AlertTopicArn
+            - Name: CORS_ALLOWED_ORIGIN
+              Value: !Ref WebOrigin
+            - Name: TLS_DIRECTORY
+              Value: /dev/shm
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpointAddress
+            - Name: REDIS_PORT
+              Value: !Ref RedisPort
+            - Name: REDIS_TLS
+              Value: "true"
+          # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupMul
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: mul
+              mode: non-blocking
+              max-buffer-size: 25m
+
+  ServiceMul:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref TaskDefinitionMul
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref SvcSecurityGroupId
+      LoadBalancers:
+        - TargetGroupArn: !Ref TargetGroupArnMul
+          ContainerName: mul
+          ContainerPort: !Ref ContainerPort
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+  # ---------------------------------------------------------
+  # div
+  # ---------------------------------------------------------
+  LogGroupDiv:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Execution role: pulls its own image and writes its own log group, nothing else.
+  ExecRoleDiv:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-div-exec-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-div-exec-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${LogGroupDiv.Arn}:*"
+
+  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  TaskRoleDiv:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-div-task-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-div-task-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadApplicationSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+              - Sid: DecryptSecretWithEnvironmentKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - Sid: PublishAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopicArn
+              - Sid: UseEnvironmentKeyForAlerts
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sns.${AWS::Region}.amazonaws.com"
+
+  TaskDefinitionDiv:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "ecst-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecRoleDiv.Arn
+      TaskRoleArn: !GetAtt TaskRoleDiv.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: ARM64
+      # Ephemeral scratch space (the TLS material is kept in /dev/shm): the only writable paths.
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: div
+          Image: !Sub "${RepositoryUriDiv}:${ImageTag}"
+          Essential: true
+          Privileged: false
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+              ReadOnly: false
+          # References and addresses only: the secret value is read by the task at run time.
+          Environment:
+            - Name: ENVIRONMENT
+              Value: !Ref EnvironmentType
+            - Name: SERVICE_NAME
+              Value: div
+            - Name: APP_SECRET_ARN
+              Value: !Ref AppSecretArn
+            - Name: DB_HOST
+              Value: !Ref DbEndpointAddress
+            - Name: DB_PORT
+              Value: !Ref DbPort
+            - Name: DB_NAME
+              Value: !Ref DbName
+            - Name: ALERT_TOPIC_ARN
+              Value: !Ref AlertTopicArn
+            - Name: CORS_ALLOWED_ORIGIN
+              Value: !Ref WebOrigin
+            - Name: TLS_DIRECTORY
+              Value: /dev/shm
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpointAddress
+            - Name: REDIS_PORT
+              Value: !Ref RedisPort
+            - Name: REDIS_TLS
+              Value: "true"
+          # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupDiv
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: div
+              mode: non-blocking
+              max-buffer-size: 25m
+
+  ServiceDiv:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref TaskDefinitionDiv
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref SvcSecurityGroupId
+      LoadBalancers:
+        - TargetGroupArn: !Ref TargetGroupArnDiv
+          ContainerName: div
+          ContainerPort: !Ref ContainerPort
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+  # ---------------------------------------------------------
+  # history
+  # ---------------------------------------------------------
+  LogGroupHistory:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "lg-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Execution role: pulls its own image and writes its own log group, nothing else.
+  ExecRoleHistory:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-history-exec-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-history-exec-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RegistryLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/ecr-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${LogGroupHistory.Arn}:*"
+
+  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  TaskRoleHistory:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-history-task-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-history-task-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadApplicationSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref AppSecretArn
+              - Sid: DecryptSecretWithEnvironmentKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - Sid: PublishAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopicArn
+              - Sid: UseEnvironmentKeyForAlerts
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sns.${AWS::Region}.amazonaws.com"
+
+  TaskDefinitionHistory:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "ecst-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecRoleHistory.Arn
+      TaskRoleArn: !GetAtt TaskRoleHistory.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: ARM64
+      # Ephemeral scratch space (the TLS material is kept in /dev/shm): the only writable paths.
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: history
+          Image: !Sub "${RepositoryUriHistory}:${ImageTag}"
+          Essential: true
+          Privileged: false
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+              ReadOnly: false
+          # References and addresses only: the secret value is read by the task at run time.
+          Environment:
+            - Name: ENVIRONMENT
+              Value: !Ref EnvironmentType
+            - Name: SERVICE_NAME
+              Value: history
+            - Name: APP_SECRET_ARN
+              Value: !Ref AppSecretArn
+            - Name: DB_HOST
+              Value: !Ref DbEndpointAddress
+            - Name: DB_PORT
+              Value: !Ref DbPort
+            - Name: DB_NAME
+              Value: !Ref DbName
+            - Name: ALERT_TOPIC_ARN
+              Value: !Ref AlertTopicArn
+            - Name: CORS_ALLOWED_ORIGIN
+              Value: !Ref WebOrigin
+            - Name: TLS_DIRECTORY
+              Value: /dev/shm
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpointAddress
+            - Name: REDIS_PORT
+              Value: !Ref RedisPort
+            - Name: REDIS_TLS
+              Value: "true"
+          # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupHistory
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: history
+              mode: non-blocking
+              max-buffer-size: 25m
+
+  ServiceHistory:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref TaskDefinitionHistory
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref SvcSecurityGroupId
+      LoadBalancers:
+        - TargetGroupArn: !Ref TargetGroupArnHistory
+          ContainerName: history
+          ContainerPort: !Ref ContainerPort
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+Outputs:
+  ServiceNameAdd:
+    Description: Name of the add service
+    Value: !GetAtt ServiceAdd.Name
+
+  ServiceNameSub:
+    Description: Name of the sub service
+    Value: !GetAtt ServiceSub.Name
+
+  ServiceNameMul:
+    Description: Name of the mul service
+    Value: !GetAtt ServiceMul.Name
+
+  ServiceNameDiv:
+    Description: Name of the div service
+    Value: !GetAtt ServiceDiv.Name
+
+  ServiceNameHistory:
+    Description: Name of the history service
+    Value: !GetAtt ServiceHistory.Name

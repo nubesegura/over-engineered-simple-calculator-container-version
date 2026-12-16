@@ -1,0 +1,362 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  NAT scheduler nested stack of the foundation root (SAM): the function that creates and deletes the NAT
+  gateway and the private default route (it runs outside the VPC), its log group and roles, the two
+  EventBridge Scheduler schedules and the error alarm. The NAT gateway is created by the function, not by
+  CloudFormation.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  PermissionsBoundaryName:
+    Type: String
+    Description: Name of the baseline IAM permissions boundary policy attached to every role
+    AllowedPattern: ^iamp-[a-z0-9]+-baseline-boundary-org$
+
+  NatScheduleEnabled:
+    Type: String
+    Description: Run the nightly NAT shutdown (true in dev); false disables both schedules and the deploy keeps the NAT on
+    AllowedValues: ["true", "false"]
+
+  NatOffSchedule:
+    Type: String
+    Description: EventBridge Scheduler cron expression that removes the NAT gateway
+    AllowedPattern: ^cron\(.+\)$
+
+  NatOnSchedule:
+    Type: String
+    Description: EventBridge Scheduler cron expression that creates the NAT gateway
+    AllowedPattern: ^cron\(.+\)$
+
+  NatTimeZone:
+    Type: String
+    Description: IANA time zone of both schedules
+    AllowedPattern: ^[A-Za-z_]+/[A-Za-z_]+$
+
+  LogRetentionDays:
+    Type: Number
+    Description: Retention in days of the function log group
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  EnableXRay:
+    Type: String
+    Description: Active X-Ray tracing of the function (prod only)
+    AllowedValues: ["true", "false"]
+
+  FunctionTimeoutSeconds:
+    Type: Number
+    Description: Function timeout; it must cover the wait for the NAT gateway to become available
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+
+  KmsKeyArn:
+    Type: String
+    Description: ARN of the environment key (dead-letter queue encryption)
+
+  DeadLetterQueueArn:
+    Type: String
+    Description: ARN of the dead-letter queue of the schedules and the function
+
+  AlertTopicArn:
+    Type: String
+    Description: ARN of the alerts topic (alarm action)
+
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet where the function creates the NAT gateway (zone a)
+
+  PrivateRouteTableId:
+    Type: String
+    Description: Private route table whose default route the function manages
+    AllowedPattern: ^rtb-[0-9a-f]+$
+
+  EipAllocationId:
+    Type: String
+    Description: Allocation id of the Elastic IP attached to the NAT gateway
+    AllowedPattern: ^eipalloc-[0-9a-f]+$
+
+  # The five mandatory tags: the function puts them on the NAT gateway it creates and its role only
+  # creates NAT gateways that carry them. env-type is EnvironmentType.
+  TagTeamOwner:
+    Type: String
+    Description: Value of the team-owner tag
+    MinLength: 1
+
+  TagProjectName:
+    Type: String
+    Description: Value of the project-name tag
+    MinLength: 1
+
+  TagAppName:
+    Type: String
+    Description: Value of the app-name tag
+    MinLength: 1
+
+  TagRepoName:
+    Type: String
+    Description: Value of the repo-name tag (the repository name)
+    MinLength: 1
+
+Conditions:
+  ScheduleEnabled: !Equals [!Ref NatScheduleEnabled, "true"]
+  XrayEnabled: !Equals [!Ref EnableXRay, "true"]
+
+Resources:
+  # Created here so it has the retention (Lambda would create it without). Default CloudWatch encryption.
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/fnc-${StrippedRegion}-${Context}-ecs-nat-scheduler-${EnvironmentType}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------
+  # Function role: NAT gateway with the five tags, private default route, dead-letter queue, own logs
+  # ---------------------------------------------------------
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-nat-scheduler-fnc-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-nat-scheduler-fnc-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadNetworkState
+                Effect: Allow
+                Action:
+                  - ec2:DescribeNatGateways
+                  - ec2:DescribeRouteTables
+                Resource: "*"
+              - Sid: CreateTaggedNatGateway
+                Effect: Allow
+                Action: ec2:CreateNatGateway
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${PublicSubnetId}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${EipAllocationId}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/Name: !Sub "nat-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+                    aws:RequestTag/team-owner: !Ref TagTeamOwner
+                    aws:RequestTag/project-name: !Ref TagProjectName
+                    aws:RequestTag/app-name: !Ref TagAppName
+                    aws:RequestTag/repo-name: !Ref TagRepoName
+                    aws:RequestTag/env-type: !Ref EnvironmentType
+              - Sid: TagNatGatewayOnCreate
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: CreateNatGateway
+              - Sid: DeleteOwnNatGateway
+                Effect: Allow
+                Action: ec2:DeleteNatGateway
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/Name: !Sub "nat-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+                    aws:ResourceTag/env-type: !Ref EnvironmentType
+                    aws:ResourceTag/repo-name: !Ref TagRepoName
+              - Sid: ManagePrivateDefaultRoute
+                Effect: Allow
+                Action:
+                  - ec2:CreateRoute
+                  - ec2:ReplaceRoute
+                  - ec2:DeleteRoute
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableId}"
+              - Sid: SendFailedInvocationsToDeadLetterQueue
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !Ref DeadLetterQueueArn
+              - Sid: UseEnvironmentKeyForQueue
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sqs.${AWS::Region}.amazonaws.com"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${FunctionLogGroup.Arn}:*"
+              - !If
+                - XrayEnabled
+                - Sid: XRayTracing
+                  Effect: Allow
+                  Action:
+                    - xray:PutTraceSegments
+                    - xray:PutTelemetryRecords
+                  Resource: "*"
+                - !Ref AWS::NoValue
+
+  # ---------------------------------------------------------
+  # Function (no third-party dependencies: boto3 comes with the runtime). Outside the VPC by design: it
+  # must be able to create the gateway that the VPC egress depends on.
+  # ---------------------------------------------------------
+  NatSchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "fnc-${StrippedRegion}-${Context}-ecs-nat-scheduler-${EnvironmentType}"
+      Role: !GetAtt FunctionRole.Arn
+      Runtime: python3.14
+      Architectures: [arm64]
+      Handler: handler.handler
+      Timeout: !Ref FunctionTimeoutSeconds
+      MemorySize: 128
+      CodeUri: ../../../src/scheduler/nat_scheduler
+      Environment:
+        Variables:
+          PUBLIC_SUBNET_ID: !Ref PublicSubnetId
+          PRIVATE_ROUTE_TABLE_ID: !Ref PrivateRouteTableId
+          EIP_ALLOCATION_ID: !Ref EipAllocationId
+          NAME_TAG: !Sub "nat-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+          TAGS_JSON: !Sub '{"app-name":"${TagAppName}","env-type":"${EnvironmentType}","project-name":"${TagProjectName}","repo-name":"${TagRepoName}","team-owner":"${TagTeamOwner}"}'
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !Ref DeadLetterQueueArn
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref FunctionLogGroup
+      Tracing: !If [XrayEnabled, Active, PassThrough]
+
+  # ---------------------------------------------------------
+  # EventBridge Scheduler: off at night, on in the morning (invoke only this function)
+  # ---------------------------------------------------------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-nat-schedules-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-nat-schedules-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeOnlyTheNatScheduler
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt NatSchedulerFunction.Arn
+              - Sid: SendFailedSchedulesToDeadLetterQueue
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !Ref DeadLetterQueueArn
+              - Sid: UseEnvironmentKeyForQueue
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sqs.${AWS::Region}.amazonaws.com"
+
+  OffSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-nat-off-${EnvironmentType}"
+      Description: Remove the NAT gateway at night
+      State: !If [ScheduleEnabled, ENABLED, DISABLED]
+      ScheduleExpression: !Ref NatOffSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt NatSchedulerFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"action":"off"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  OnSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-nat-on-${EnvironmentType}"
+      Description: Create the NAT gateway and the private default route in the morning
+      State: !If [ScheduleEnabled, ENABLED, DISABLED]
+      ScheduleExpression: !Ref NatOnSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt NatSchedulerFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"action":"on"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  # ---------------------------------------------------------
+  # Alarm on function errors
+  # ---------------------------------------------------------
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-nat-scheduler-errors-${EnvironmentType}"
+      AlarmDescription: The NAT scheduler function failed; the NAT gateway and the private default route may be inconsistent
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NatSchedulerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+Outputs:
+  NatSchedulerFunctionName:
+    Description: Name of the NAT scheduler function (invoked with on before anything that needs egress)
+    Value: !Ref NatSchedulerFunction

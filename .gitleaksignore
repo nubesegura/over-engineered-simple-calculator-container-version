@@ -1,0 +1,2 @@
+# False positive: PasswordLength constant, the password comes from get_random_password at runtime
+aws/src/rotation/db_rotation/handler.py:generic-api-key:127

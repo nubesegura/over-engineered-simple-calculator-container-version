@@ -1,0 +1,15 @@
+{
+  "Parameters": {
+    "EnvironmentType": "dev",
+    "TagProjectName": "project",
+    "TagAppName": "app",
+    "TagRepoName": "over-engineered-simple-calculator-container-version"
+  },
+  "Tags": {
+    "team-owner": "team",
+    "project-name": "project",
+    "app-name": "app",
+    "repo-name": "over-engineered-simple-calculator-container-version",
+    "env-type": "dev"
+  }
+}

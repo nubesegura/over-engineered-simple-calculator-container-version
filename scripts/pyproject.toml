@@ -1,0 +1,6 @@
+# Configuration of the repository scripts (deployment helpers, diagram builders and their tests).
+# Ruff: ruff.toml. mypy is not configured yet: the helpers and builders are not checked with it.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

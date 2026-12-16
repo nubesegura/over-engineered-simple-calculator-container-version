@@ -1,0 +1,269 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Database nested stack of the foundation root: DB subnet group, parameter group, exported engine log
+  groups (prod), the PostgreSQL 17 instance with its master secret managed by RDS, and the rotation
+  schedule of that secret. The instance is declared twice (dev: Delete, prod: final snapshot) because
+  DeletionPolicy takes literal values only.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  KmsKeyArn:
+    Type: String
+    Description: ARN of the environment key (storage and master secret encryption)
+
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets of both zones (comma separated)
+
+  DbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group of the database
+
+  InstanceClass:
+    Type: String
+    Description: Instance class of the database
+    Default: db.t4g.micro
+    AllowedPattern: ^db\.t4g\.[a-z0-9]+$
+
+  AllocatedStorageGb:
+    Type: Number
+    Description: Allocated gp3 storage in GB
+    Default: 20
+    MinValue: 20
+
+  DatabasePort:
+    Type: Number
+    Description: PostgreSQL port
+    Default: 5432
+
+  DbName:
+    Type: String
+    Description: Name of the initial database
+    Default: calculator
+    AllowedPattern: ^[a-z][a-z0-9_]{0,62}$
+
+  MasterUsername:
+    Type: String
+    Description: Master user name (custom, never the engine default); only the migration job and the rotation function use it
+    Default: calcadmin
+    AllowedPattern: ^[a-z][a-z0-9_]{2,30}$
+
+  DbBackupRetentionDays:
+    Type: Number
+    Description: Automated backup retention in days (1 in dev, 15 in prod)
+    MinValue: 1
+    MaxValue: 35
+
+  DbDeletionProtection:
+    Type: String
+    Description: Deletion protection of the instance (true in prod)
+    AllowedValues: ["true", "false"]
+
+  EnableDbLogExports:
+    Type: String
+    Description: Ship the postgresql and upgrade logs to CloudWatch Logs (prod only)
+    AllowedValues: ["true", "false"]
+
+  LogRetentionDays:
+    Type: Number
+    Description: Retention in days of the exported engine log groups
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+
+  MasterRotationDays:
+    Type: Number
+    Description: Days between rotations of the master secret managed by RDS
+    Default: 3
+    MinValue: 1
+
+Conditions:
+  IsProd: !Equals [!Ref EnvironmentType, prod]
+  IsDev: !Equals [!Ref EnvironmentType, dev]
+  ExportLogs: !Equals [!Ref EnableDbLogExports, "true"]
+
+Resources:
+  SubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "dbsg-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+      DBSubnetGroupDescription: Private subnets of both zones for the calculator database
+      SubnetIds: !Ref PrivateSubnetIds
+
+  ParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub "dbpg-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+      Family: postgres17
+      Description: Calculator database, TLS required
+      Parameters:
+        rds.force_ssl: "1"
+
+  # Exported engine logs: created here (not by RDS) so they have the retention. The path is fixed by RDS.
+  PostgresqlLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ExportLogs
+    Properties:
+      LogGroupName: !Sub "/aws/rds/instance/rds-${StrippedRegion}-${Context}-ecs-${EnvironmentType}/postgresql"
+      RetentionInDays: !Ref LogRetentionDays
+
+  UpgradeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ExportLogs
+    Properties:
+      LogGroupName: !Sub "/aws/rds/instance/rds-${StrippedRegion}-${Context}-ecs-${EnvironmentType}/upgrade"
+      RetentionInDays: !Ref LogRetentionDays
+
+  DbInstanceDev:
+    Type: AWS::RDS::DBInstance
+    Condition: IsDev
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Metadata:
+      cfn-lint:
+        config:
+          # W3691 flags EngineVersion "17" as deprecated because it is not a full version from the bundled
+          # list. A major-version prefix is accepted by RDS and CloudFormation; automatic minor upgrades
+          # move the minor.
+          ignore_checks: [W3691]
+    Properties:
+      DBInstanceIdentifier: !Sub "rds-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+      Engine: postgres
+      EngineVersion: "17"
+      DBInstanceClass: !Ref InstanceClass
+      StorageType: gp3
+      AllocatedStorage: !Ref AllocatedStorageGb
+      StorageEncrypted: true
+      KmsKeyId: !Ref KmsKeyArn
+      MultiAZ: false
+      PubliclyAccessible: false
+      Port: !Ref DatabasePort
+      DBName: !Ref DbName
+      DBSubnetGroupName: !Ref SubnetGroup
+      DBParameterGroupName: !Ref ParameterGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroupId
+      # No password: RDS creates and rotates the master secret in Secrets Manager (encrypted with the key).
+      MasterUsername: !Ref MasterUsername
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId: !Ref KmsKeyArn
+      EnableIAMDatabaseAuthentication: false
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: true
+      EnablePerformanceInsights: false
+      BackupRetentionPeriod: !Ref DbBackupRetentionDays
+      DeletionProtection: !Ref DbDeletionProtection
+      # The Select returns the log type and references the log group, so the instance is created after its
+      # log groups without a conditional DependsOn.
+      EnableCloudwatchLogsExports: !If
+        - ExportLogs
+        - - !Select [0, [postgresql, !Ref PostgresqlLogGroup]]
+          - !Select [0, [upgrade, !Ref UpgradeLogGroup]]
+        - !Ref AWS::NoValue
+
+  DbInstanceProd:
+    Type: AWS::RDS::DBInstance
+    Condition: IsProd
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Metadata:
+      cfn-lint:
+        config:
+          # W3691 flags EngineVersion "17" as deprecated because it is not a full version from the bundled
+          # list. A major-version prefix is accepted by RDS and CloudFormation; automatic minor upgrades
+          # move the minor.
+          ignore_checks: [W3691]
+    Properties:
+      DBInstanceIdentifier: !Sub "rds-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
+      Engine: postgres
+      EngineVersion: "17"
+      DBInstanceClass: !Ref InstanceClass
+      StorageType: gp3
+      AllocatedStorage: !Ref AllocatedStorageGb
+      StorageEncrypted: true
+      KmsKeyId: !Ref KmsKeyArn
+      MultiAZ: false
+      PubliclyAccessible: false
+      Port: !Ref DatabasePort
+      DBName: !Ref DbName
+      DBSubnetGroupName: !Ref SubnetGroup
+      DBParameterGroupName: !Ref ParameterGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroupId
+      # No password: RDS creates and rotates the master secret in Secrets Manager (encrypted with the key).
+      MasterUsername: !Ref MasterUsername
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId: !Ref KmsKeyArn
+      EnableIAMDatabaseAuthentication: false
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: true
+      EnablePerformanceInsights: false
+      BackupRetentionPeriod: !Ref DbBackupRetentionDays
+      DeletionProtection: !Ref DbDeletionProtection
+      # The Select returns the log type and references the log group, so the instance is created after its
+      # log groups without a conditional DependsOn.
+      EnableCloudwatchLogsExports: !If
+        - ExportLogs
+        - - !Select [0, [postgresql, !Ref PostgresqlLogGroup]]
+          - !Select [0, [upgrade, !Ref UpgradeLogGroup]]
+        - !Ref AWS::NoValue
+
+  # Managed rotation of the master secret: no function is set. The first rotation happens at the first
+  # schedule, not at creation.
+  MasterSecretRotation:
+    Type: AWS::SecretsManager::RotationSchedule
+    Properties:
+      SecretId: !If [IsProd, !GetAtt DbInstanceProd.MasterUserSecret.SecretArn, !GetAtt DbInstanceDev.MasterUserSecret.SecretArn]
+      RotateImmediatelyOnUpdate: false
+      RotationRules:
+        AutomaticallyAfterDays: !Ref MasterRotationDays
+
+Outputs:
+  EndpointAddress:
+    Description: DNS name of the database instance
+    Value: !If [IsProd, !GetAtt DbInstanceProd.Endpoint.Address, !GetAtt DbInstanceDev.Endpoint.Address]
+
+  Port:
+    Description: Port of the database instance
+    Value: !If [IsProd, !GetAtt DbInstanceProd.Endpoint.Port, !GetAtt DbInstanceDev.Endpoint.Port]
+
+  DbName:
+    Description: Name of the initial database
+    Value: !Ref DbName
+
+  InstanceIdentifier:
+    Description: Identifier of the database instance
+    Value: !If [IsProd, !Ref DbInstanceProd, !Ref DbInstanceDev]
+
+  MasterSecretArn:
+    Description: ARN of the master secret created and rotated by RDS
+    Value: !Ref MasterSecretRotation
+
+  # A secret ARN is "<name>-<6 random characters>" and the RDS name is "rds!db-<uuid>": the name without
+  # the suffix is the first six hyphen-separated parts. Used by the failed-rotation rule.
+  MasterSecretNamePrefix:
+    Description: Name of the master secret without the random suffix
+    Value: !Join
+      - "-"
+      - - !Select [0, !Split ["-", !Select [1, !Split [":secret:", !Ref MasterSecretRotation]]]]
+        - !Select [1, !Split ["-", !Select [1, !Split [":secret:", !Ref MasterSecretRotation]]]]
+        - !Select [2, !Split ["-", !Select [1, !Split [":secret:", !Ref MasterSecretRotation]]]]
+        - !Select [3, !Split ["-", !Select [1, !Split [":secret:", !Ref MasterSecretRotation]]]]
+        - !Select [4, !Split ["-", !Select [1, !Split [":secret:", !Ref MasterSecretRotation]]]]
+        - !Select [5, !Split ["-", !Select [1, !Split [":secret:", !Ref MasterSecretRotation]]]]

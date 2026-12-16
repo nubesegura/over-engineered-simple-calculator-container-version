@@ -1,0 +1,6 @@
+# Tools of the script checks in the iac-cloudformation job (.github/workflows/ci.yml): lint of
+# scripts/, the helper tests and the diagram builders with --check. Pinned with ==; pytest, ruff and
+# PyYAML use the same versions as src/backend/calculator_core/requirements-dev.txt.
+pytest==9.1.1
+ruff==0.16.10
+PyYAML==6.0.3

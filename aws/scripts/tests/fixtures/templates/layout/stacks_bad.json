@@ -1,0 +1,24 @@
+{
+  "repository": "some-repo",
+  "roots": {
+    "foundation": {
+      "template": "templates/root-missing.yaml",
+      "runtimeParameters": ["Ghost"],
+      "nestedStacks": [
+        {"logicalId": "WrongStack", "template": "templates/nested/security.yaml"},
+        {"logicalId": "SecurityStack", "template": "templates/nested/network.yaml"}
+      ],
+      "outputs": ["NoSuchOutput"]
+    },
+    "app": {
+      "template": "templates/root-app.yaml",
+      "runtimeParameters": ["ImageTag"],
+      "nestedStacks": []
+    }
+  },
+  "environments": {
+    "dev": {"rootStacks": {"foundation": "stk-useast2-other-foundation-dev", "app": "stk-useast2-oecalc-ecs-app-dev"}},
+    "prod": {"rootStacks": {"foundation": "stk-useast2-oecalc-ecs-foundation-prod", "app": "stk-useast2-oecalc-ecs-app-prod"}}
+  },
+  "prodStackPolicies": {"foundation": {"root": "missing-policy.json"}, "app": {"root": "stack-policy-app-prod.json"}}
+}

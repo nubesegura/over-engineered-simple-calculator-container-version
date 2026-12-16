@@ -1,0 +1,70 @@
+# SAM CLI configuration (CloudFormation path). One section per environment and root stack, same keys.
+# `dev` and `prod` build and validate the foundation root; `dev-app` and `prod-app` the app root.
+# Parameters, tags and stack names come from parameters/<env>-us-east-2.json and templates/stacks.json,
+# never from here. There is no deploy section: every deployment is a guarded change set created by the
+# deploy script.
+#
+# Artifacts bucket: the shared add-ons bucket. Its name holds the account id, so it is not written here:
+# the deploy script reads it at run time from the SSM name in stacks.json (artifactsBucketParameter) and
+# passes it to `sam package`. A missing parameter or bucket stops the deploy. resolve_s3 is never used.
+version = 0.1
+
+[dev.global.parameters]
+region = "us-east-2"
+
+[dev.build.parameters]
+template_file = "templates/root-foundation.yaml"
+cached = false
+parallel = false
+
+[dev.validate.parameters]
+template_file = "templates/root-foundation.yaml"
+lint = true
+
+[dev.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/dev"
+
+[dev-app.global.parameters]
+region = "us-east-2"
+
+[dev-app.build.parameters]
+template_file = "templates/root-app.yaml"
+cached = false
+parallel = false
+
+[dev-app.validate.parameters]
+template_file = "templates/root-app.yaml"
+lint = true
+
+[dev-app.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/dev"
+
+[prod.global.parameters]
+region = "us-east-2"
+
+[prod.build.parameters]
+template_file = "templates/root-foundation.yaml"
+cached = false
+parallel = false
+
+[prod.validate.parameters]
+template_file = "templates/root-foundation.yaml"
+lint = true
+
+[prod.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/prod"
+
+[prod-app.global.parameters]
+region = "us-east-2"
+
+[prod-app.build.parameters]
+template_file = "templates/root-app.yaml"
+cached = false
+parallel = false
+
+[prod-app.validate.parameters]
+template_file = "templates/root-app.yaml"
+lint = true
+
+[prod-app.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/prod"

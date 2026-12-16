@@ -1,0 +1,17 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  EnvironmentType:
+    Type: String
+Resources:
+  RoleStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: nested/role_child.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+  NoRoleStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: nested/plain_child.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType

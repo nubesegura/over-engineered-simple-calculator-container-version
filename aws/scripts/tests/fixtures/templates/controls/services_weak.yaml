@@ -1,0 +1,54 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  Fn::ForEach::Loop:
+    - Svc
+    - [add, sub]
+    - Queue${Svc}:
+        Type: AWS::SQS::Queue
+  ServiceFoo:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-foo-${EnvironmentType}"
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: false
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+  TaskDefinitionOne:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [EC2]
+      NetworkMode: bridge
+      ContainerDefinitions:
+        - Name: one
+          Privileged: true
+          ReadonlyRootFilesystem: false
+          Environment:
+            - Name: DB_PASSWORD
+              Value: x
+          Secrets:
+            - Name: TOKEN
+              ValueFrom: x
+          LogConfiguration:
+            LogDriver: json-file
+  TaskDefinitionTwo:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+      ContainerDefinitions:
+        - Name: two
+          Privileged: false
+          ReadonlyRootFilesystem: true
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: x
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: x

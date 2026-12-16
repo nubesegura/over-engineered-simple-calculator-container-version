@@ -1,0 +1,6 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: someone@example.com
+Resources: {}

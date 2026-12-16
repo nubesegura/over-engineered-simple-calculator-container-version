@@ -1,0 +1,176 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Registry nested stack of the foundation root: seven ECR repositories (six service images and the
+  migration image), immutable tags, scan on push, customer managed key and a lifecycle policy each.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  KmsKeyArn:
+    Type: String
+    Description: ARN of the environment key (repository encryption)
+
+  ForceDestroyData:
+    Type: String
+    Description: Delete repositories that still hold images when the stack is deleted (dev only)
+    AllowedValues: ["true", "false"]
+
+  ImagesToKeep:
+    Type: Number
+    Description: Images kept by the lifecycle policy of the service repositories
+    Default: 5
+    MinValue: 1
+
+  MigrateImagesToKeep:
+    Type: Number
+    Description: Images kept by the lifecycle policy of the migration repository
+    Default: 3
+    MinValue: 1
+
+Conditions:
+  EmptyOnDelete: !Equals [!Ref ForceDestroyData, "true"]
+
+Resources:
+  RepositoryAdd:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${ImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}]}'
+
+  RepositorySub:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${ImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}]}'
+
+  RepositoryMul:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${ImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}]}'
+
+  RepositoryDiv:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${ImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}]}'
+
+  RepositoryHistory:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${ImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}]}'
+
+  RepositoryIngest:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-ingest-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${ImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}]}'
+
+  RepositoryMigrate:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "ecr-${StrippedRegion}-${Context}-ecs-migrate-${EnvironmentType}"
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [EmptyOnDelete, true, false]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref KmsKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub '{"rules":[{"rulePriority":1,"description":"Keep the newest ${MigrateImagesToKeep} images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${MigrateImagesToKeep}},"action":{"type":"expire"}}]}'
+
+Outputs:
+  RepositoryUriAdd:
+    Description: URI of the add repository
+    Value: !GetAtt RepositoryAdd.RepositoryUri
+
+  RepositoryUriSub:
+    Description: URI of the sub repository
+    Value: !GetAtt RepositorySub.RepositoryUri
+
+  RepositoryUriMul:
+    Description: URI of the mul repository
+    Value: !GetAtt RepositoryMul.RepositoryUri
+
+  RepositoryUriDiv:
+    Description: URI of the div repository
+    Value: !GetAtt RepositoryDiv.RepositoryUri
+
+  RepositoryUriHistory:
+    Description: URI of the history repository
+    Value: !GetAtt RepositoryHistory.RepositoryUri
+
+  RepositoryUriIngest:
+    Description: URI of the ingest repository
+    Value: !GetAtt RepositoryIngest.RepositoryUri
+
+  RepositoryUriMigrate:
+    Description: URI of the migrate repository
+    Value: !GetAtt RepositoryMigrate.RepositoryUri
+
+  RepositoryArnMigrate:
+    Description: ARN of the migrate repository (pull permission of the migration task)
+    Value: !GetAtt RepositoryMigrate.Arn

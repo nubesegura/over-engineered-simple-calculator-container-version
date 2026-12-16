@@ -1,0 +1,4 @@
+{
+  "dev": {"Parameters": {"EnvironmentType": "dev", "Context": "oecalc", "StrippedRegion": "useast2", "VpcId": "vpc-from-file", "ApiCertificateArn": "/oecalc/dev/other"}},
+  "prod": {"Parameters": {"EnvironmentType": "prod", "Context": "oecalc", "StrippedRegion": "useast2", "ApiCertificateArn": "/oecalc/prod/api-certificate-arn"}}
+}

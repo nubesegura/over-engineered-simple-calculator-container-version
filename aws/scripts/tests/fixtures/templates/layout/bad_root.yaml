@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Needed:
+    Type: String
+  FromFile:
+    Type: String
+  Provided:
+    Type: String
+Resources:
+  ChildStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: nested/bad_child.yaml
+      Parameters:
+        Provided: !Ref Provided
+        Ghost: x
+  MissingFileStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: nested/missing.yaml
+  RemoteStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: https://example.invalid/remote.yaml
+Outputs:
+  NoSuchOutput:
+    Value: !GetAtt ChildStack.Outputs.NoSuchKey
+  PlainAttribute:
+    Value: !GetAtt ChildStack.StackId
+  StringForm:
+    Value: !GetAtt "ChildStack.Outputs.Other"

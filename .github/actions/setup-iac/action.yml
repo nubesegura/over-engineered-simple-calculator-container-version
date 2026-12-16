@@ -1,0 +1,72 @@
+name: Set up IaC tooling
+description: Installs the pinned Terraform, Terragrunt and (optionally) TFLint versions (Terragrunt and TFLint verified against SHA-256 values pinned in this action).
+
+inputs:
+  terraform-version:
+    description: Terraform version (must satisfy required_version in modules/*/versions.tf)
+    required: true
+  terragrunt-version:
+    description: Terragrunt version (without the leading "v")
+    required: true
+  tflint-version:
+    description: TFLint version (without the leading "v"); empty skips the installation
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false # keeps `terragrunt output -raw` clean
+
+    - name: Install Terragrunt
+      shell: bash
+      env:
+        TG_VERSION: ${{ inputs.terragrunt-version }}
+      run: |
+        set -euo pipefail
+        base="https://github.com/gruntwork-io/terragrunt/releases/download/v${TG_VERSION}"
+        cd "$RUNNER_TEMP"
+        # Expected SHA-256 of terragrunt_linux_amd64, taken from the official release SHA256SUMS of the
+        # pinned version. Bumping the version means adding its hash here (the release file is not trusted).
+        case "$TG_VERSION" in
+          1.1.5) expected="ffc9a19a2eeb5bd9d8dcf8fb7ce3f2a51754a815fecfbdd4aaa35e526dd1d352" ;;
+          *)
+            echo "::error::No pinned SHA-256 for Terragrunt $TG_VERSION in .github/actions/setup-iac/action.yml"
+            exit 1
+            ;;
+        esac
+        curl -fsSLo terragrunt_linux_amd64 "$base/terragrunt_linux_amd64"
+        echo "$expected  terragrunt_linux_amd64" | sha256sum -c -
+        mkdir -p "$HOME/.local/bin"
+        install -m 0755 terragrunt_linux_amd64 "$HOME/.local/bin/terragrunt"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/terragrunt" --version
+
+    - name: Install TFLint
+      if: inputs.tflint-version != ''
+      shell: bash
+      env:
+        TFLINT_VERSION: ${{ inputs.tflint-version }}
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        # Expected SHA-256 of tflint_linux_amd64.zip, taken from the checksums.txt of the official release of the
+        # pinned version. Bumping the version means adding its hash here (the release file is not trusted).
+        case "$TFLINT_VERSION" in
+          0.64.0) expected="cca9d13e2e1d7a2c627af60ff899a3c9b74212899416aeb96ec764d2ef954537" ;;
+          *)
+            echo "::error::No pinned SHA-256 for TFLint $TFLINT_VERSION in .github/actions/setup-iac/action.yml"
+            exit 1
+            ;;
+        esac
+        curl -fsSLo tflint.zip "https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}/tflint_linux_amd64.zip"
+        echo "$expected  tflint.zip" | sha256sum -c -
+        unzip -q tflint.zip tflint
+        mkdir -p "$HOME/.local/bin"
+        install -m 0755 tflint "$HOME/.local/bin/tflint"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/tflint" --version

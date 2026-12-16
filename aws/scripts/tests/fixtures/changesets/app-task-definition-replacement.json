@@ -1,0 +1,14 @@
+{
+  "description": "Root change set of the app root: a new image tag replaces the task definitions of two services (allowed) and the services are updated in place.",
+  "root": [
+    {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "ServicesStack", "ResourceType": "AWS::CloudFormation::Stack", "Replacement": "False", "ChangeSetId": "nested-services"}}
+  ],
+  "nested": {
+    "nested-services": [
+      {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "TaskDefinitionAdd", "ResourceType": "AWS::ECS::TaskDefinition", "Replacement": "True"}},
+      {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "TaskDefinitionSub", "ResourceType": "AWS::ECS::TaskDefinition", "Replacement": "True"}},
+      {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "ServiceAdd", "ResourceType": "AWS::ECS::Service", "Replacement": "False"}},
+      {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "ServiceSub", "ResourceType": "AWS::ECS::Service", "Replacement": "False"}}
+    ]
+  }
+}

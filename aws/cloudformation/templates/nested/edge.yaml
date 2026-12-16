@@ -1,0 +1,590 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Edge nested stack of the app root: internet-facing load balancer, HTTPS listener (TLS 1.3 policy, default
+  answer 404) and HTTP listener (301 redirect), one HTTPS target group per service, one preflight rule and
+  one JWT-validation rule per service path, the optional web ACL association and the two SSM parameters that
+  publish the alias target of the API host name. Rule priorities: preflight 10-50 before token 110-150.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the target groups
+
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets of both zones (comma separated)
+
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group of the load balancer
+
+  ApiCertificateArn:
+    Type: String
+    Description: ARN of the regional API certificate (resolved by the root stack from the shared-resources SSM parameter)
+    AllowedPattern: ^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[A-Za-z0-9-]+$
+
+  CognitoUserPoolId:
+    Type: String
+    Description: Cognito user pool whose ID tokens the load balancer verifies (GitHub environment variable)
+    AllowedPattern: ^[a-z]{2}-[a-z]+-[0-9]_[A-Za-z0-9]+$
+
+  CognitoAppClientId:
+    Type: String
+    Description: Cognito app client id expected in the aud claim (GitHub environment variable)
+    MinLength: 1
+
+  AlbDeletionProtection:
+    Type: String
+    Description: Deletion protection of the load balancer (true in prod)
+    AllowedValues: ["true", "false"]
+
+  WebAclArn:
+    Type: String
+    Description: ARN of the regional web ACL of the account add-ons; empty means no association
+    Default: ""
+    AllowedPattern: ^$|^arn:aws[a-z-]*:wafv2:[a-z0-9-]+:[0-9]{12}:regional/webacl/.+$
+
+  AlbAccessLogsBucketSsmName:
+    Type: String
+    Description: Name of the SSM parameter that holds the account log bucket of the load balancers; empty means access logs off
+    Default: ""
+    AllowedPattern: ^$|^/[A-Za-z0-9_./-]+$
+
+  TagRepoName:
+    Type: String
+    Description: Repository name, first part of the access log prefix
+    MinLength: 1
+
+  ContainerPort:
+    Type: Number
+    Description: HTTPS port of the service containers; it must match the security group rules of the foundation
+    Default: 8443
+
+Conditions:
+  HasWebAcl: !Not [!Equals [!Ref WebAclArn, ""]]
+  HasAlbAccessLogs: !Not [!Equals [!Ref AlbAccessLogsBucketSsmName, ""]]
+
+Resources:
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "alb-${StrippedRegion}-${Context}-ecs-api-${EnvironmentType}"
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups:
+        - !Ref AlbSecurityGroupId
+      LoadBalancerAttributes:
+        - Key: deletion_protection.enabled
+          Value: !Ref AlbDeletionProtection
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+        - Key: routing.http.desync_mitigation_mode
+          Value: strictest
+        - !If
+          - HasAlbAccessLogs
+          - Key: access_logs.s3.enabled
+            Value: "true"
+          - !Ref AWS::NoValue
+        - !If
+          - HasAlbAccessLogs
+          - Key: access_logs.s3.bucket
+            Value: !Sub "{{resolve:ssm:${AlbAccessLogsBucketSsmName}}}"
+          - !Ref AWS::NoValue
+        - !If
+          - HasAlbAccessLogs
+          - Key: access_logs.s3.prefix
+            Value: !Sub "${TagRepoName}/${EnvironmentType}"
+          - !Ref AWS::NoValue
+
+  # Anything that matches no service rule gets a fixed 404; there is no default forward.
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref ApiCertificateArn
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            ContentType: application/json
+            MessageBody: '{"error":{"code":"NOT_FOUND","message":"Not found"}}'
+            StatusCode: "404"
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: "443"
+            StatusCode: HTTP_301
+
+  # ---------------------------------------------------------
+  # add: target group, preflight rule (no token) and token rule (JWT validation, then forward)
+  # ---------------------------------------------------------
+  TargetGroupAdd:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "tg-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
+      TargetType: ip
+      Protocol: HTTPS
+      ProtocolVersion: HTTP1
+      Port: !Ref ContainerPort
+      VpcId: !Ref VpcId
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  PreflightRuleAdd:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 10
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroupAdd
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [OPTIONS]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/add
+              - /api/ecs/v1/add
+
+  TokenRuleAdd:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 110
+      Actions:
+        - Type: jwt-validation
+          Order: 1
+          JwtValidationConfig:
+            Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+            JwksEndpoint: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}/.well-known/jwks.json"
+            AdditionalClaims:
+              - Format: single-string
+                Name: aud
+                Values:
+                  - !Ref CognitoAppClientId
+              - Format: single-string
+                Name: token_use
+                Values:
+                  - id
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroupAdd
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/add
+              - /api/ecs/v1/add
+
+  # ---------------------------------------------------------
+  # sub: target group, preflight rule (no token) and token rule (JWT validation, then forward)
+  # ---------------------------------------------------------
+  TargetGroupSub:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "tg-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
+      TargetType: ip
+      Protocol: HTTPS
+      ProtocolVersion: HTTP1
+      Port: !Ref ContainerPort
+      VpcId: !Ref VpcId
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  PreflightRuleSub:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 20
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroupSub
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [OPTIONS]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/sub
+              - /api/ecs/v1/sub
+
+  TokenRuleSub:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 120
+      Actions:
+        - Type: jwt-validation
+          Order: 1
+          JwtValidationConfig:
+            Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+            JwksEndpoint: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}/.well-known/jwks.json"
+            AdditionalClaims:
+              - Format: single-string
+                Name: aud
+                Values:
+                  - !Ref CognitoAppClientId
+              - Format: single-string
+                Name: token_use
+                Values:
+                  - id
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroupSub
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/sub
+              - /api/ecs/v1/sub
+
+  # ---------------------------------------------------------
+  # mul: target group, preflight rule (no token) and token rule (JWT validation, then forward)
+  # ---------------------------------------------------------
+  TargetGroupMul:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "tg-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
+      TargetType: ip
+      Protocol: HTTPS
+      ProtocolVersion: HTTP1
+      Port: !Ref ContainerPort
+      VpcId: !Ref VpcId
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  PreflightRuleMul:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 30
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroupMul
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [OPTIONS]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/mul
+              - /api/ecs/v1/mul
+
+  TokenRuleMul:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 130
+      Actions:
+        - Type: jwt-validation
+          Order: 1
+          JwtValidationConfig:
+            Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+            JwksEndpoint: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}/.well-known/jwks.json"
+            AdditionalClaims:
+              - Format: single-string
+                Name: aud
+                Values:
+                  - !Ref CognitoAppClientId
+              - Format: single-string
+                Name: token_use
+                Values:
+                  - id
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroupMul
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/mul
+              - /api/ecs/v1/mul
+
+  # ---------------------------------------------------------
+  # div: target group, preflight rule (no token) and token rule (JWT validation, then forward)
+  # ---------------------------------------------------------
+  TargetGroupDiv:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "tg-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
+      TargetType: ip
+      Protocol: HTTPS
+      ProtocolVersion: HTTP1
+      Port: !Ref ContainerPort
+      VpcId: !Ref VpcId
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  PreflightRuleDiv:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 40
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroupDiv
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [OPTIONS]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/div
+              - /api/ecs/v1/div
+
+  TokenRuleDiv:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 140
+      Actions:
+        - Type: jwt-validation
+          Order: 1
+          JwtValidationConfig:
+            Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+            JwksEndpoint: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}/.well-known/jwks.json"
+            AdditionalClaims:
+              - Format: single-string
+                Name: aud
+                Values:
+                  - !Ref CognitoAppClientId
+              - Format: single-string
+                Name: token_use
+                Values:
+                  - id
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroupDiv
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/div
+              - /api/ecs/v1/div
+
+  # ---------------------------------------------------------
+  # history: target group, preflight rule (no token) and token rule (JWT validation, then forward)
+  # ---------------------------------------------------------
+  TargetGroupHistory:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "tg-${StrippedRegion}-${Context}-ecs-hist-${EnvironmentType}"
+      TargetType: ip
+      Protocol: HTTPS
+      ProtocolVersion: HTTP1
+      Port: !Ref ContainerPort
+      VpcId: !Ref VpcId
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  PreflightRuleHistory:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 50
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroupHistory
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [OPTIONS]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/history
+              - /api/ecs/v1/history
+
+  TokenRuleHistory:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 150
+      Actions:
+        - Type: jwt-validation
+          Order: 1
+          JwtValidationConfig:
+            Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+            JwksEndpoint: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}/.well-known/jwks.json"
+            AdditionalClaims:
+              - Format: single-string
+                Name: aud
+                Values:
+                  - !Ref CognitoAppClientId
+              - Format: single-string
+                Name: token_use
+                Values:
+                  - id
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroupHistory
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /api/v1/history
+              - /api/ecs/v1/history
+
+  # Regional web ACL of the account add-ons, associated only when its ARN is supplied (prod).
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: HasWebAcl
+    Properties:
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn: !Ref WebAclArn
+
+  # Alias target read by the shared-resources stack (weight API_WEIGHT_ECS).
+  DnsNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${Context}/${EnvironmentType}/api-backends/ecs/dns-name"
+      Type: String
+      Tier: Standard
+      Description: DNS name of the container backend load balancer
+      Value: !GetAtt LoadBalancer.DNSName
+
+  HostedZoneIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${Context}/${EnvironmentType}/api-backends/ecs/hosted-zone-id"
+      Type: String
+      Tier: Standard
+      Description: Canonical hosted zone id of the container backend load balancer
+      Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
+
+Outputs:
+  LoadBalancerFullName:
+    Description: app/<name>/<id>, the LoadBalancer dimension of the CloudWatch metrics
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+
+  LoadBalancerDnsName:
+    Description: DNS name of the load balancer
+    Value: !GetAtt LoadBalancer.DNSName
+
+  TargetGroupArnAdd:
+    Description: ARN of the add target group
+    Value: !Ref TargetGroupAdd
+
+  TargetGroupFullNameAdd:
+    Description: targetgroup/<name>/<id>, the TargetGroup dimension of the CloudWatch metrics
+    Value: !GetAtt TargetGroupAdd.TargetGroupFullName
+
+  TargetGroupArnSub:
+    Description: ARN of the sub target group
+    Value: !Ref TargetGroupSub
+
+  TargetGroupFullNameSub:
+    Description: targetgroup/<name>/<id>, the TargetGroup dimension of the CloudWatch metrics
+    Value: !GetAtt TargetGroupSub.TargetGroupFullName
+
+  TargetGroupArnMul:
+    Description: ARN of the mul target group
+    Value: !Ref TargetGroupMul
+
+  TargetGroupFullNameMul:
+    Description: targetgroup/<name>/<id>, the TargetGroup dimension of the CloudWatch metrics
+    Value: !GetAtt TargetGroupMul.TargetGroupFullName
+
+  TargetGroupArnDiv:
+    Description: ARN of the div target group
+    Value: !Ref TargetGroupDiv
+
+  TargetGroupFullNameDiv:
+    Description: targetgroup/<name>/<id>, the TargetGroup dimension of the CloudWatch metrics
+    Value: !GetAtt TargetGroupDiv.TargetGroupFullName
+
+  TargetGroupArnHistory:
+    Description: ARN of the history target group
+    Value: !Ref TargetGroupHistory
+
+  TargetGroupFullNameHistory:
+    Description: targetgroup/<name>/<id>, the TargetGroup dimension of the CloudWatch metrics
+    Value: !GetAtt TargetGroupHistory.TargetGroupFullName

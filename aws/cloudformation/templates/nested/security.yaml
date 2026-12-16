@@ -1,0 +1,399 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Security nested stack of the foundation root: customer managed key and alias, alerts topic with its
+  policy and optional e-mail subscription, and the dead-letter queue shared by the schedules, the rules
+  and the NAT function. The key and its alias are declared twice (dev: Delete, prod: Retain) because
+  DeletionPolicy takes literal values only.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  KmsDeletionWindowDays:
+    Type: Number
+    Description: Waiting period before the key is deleted, in days (7 in dev, 30 in prod)
+    MinValue: 7
+    MaxValue: 30
+
+  AlertEmail:
+    Type: String
+    Description: Recipient of the alerts topic subscription, supplied at deploy time; empty means no subscription
+    NoEcho: true
+    Default: ""
+    AllowedPattern: ^$|^[^@\s]+@[^@\s]+\.[^@\s]+$
+
+Conditions:
+  IsProd: !Equals [!Ref EnvironmentType, prod]
+  IsDev: !Equals [!Ref EnvironmentType, dev]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  # ---------------------------------------------------------
+  # Customer managed key: one resource per environment kind (dev Delete, prod Retain, M5)
+  # ---------------------------------------------------------
+  KeyDev:
+    Type: AWS::KMS::Key
+    Condition: IsDev
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub "Main CMK of ${Context} ecs backend (${EnvironmentType})"
+      Enabled: true
+      EnableKeyRotation: true
+      PendingWindowInDays: !Ref KmsDeletionWindowDays
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: !Sub "kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"
+        Statement:
+          # Administration: team key-admin actions (no kms:*).
+          - Sid: KeyAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Describe*
+              - kms:PutKeyPolicy
+              - kms:Create*
+              - kms:Update*
+              - kms:Enable*
+              - kms:RevokeGrant
+              - kms:List*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:RetireGrant
+              - kms:RotateKeyOnDemand
+            Resource: "*"
+          # Usage: IAM policies of this account grant data-plane use, only through the services that use
+          # this key in the Region (database, secrets, ingestion bucket, registry, topic, queue).
+          - Sid: KeyUsageViaServices
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService:
+                  - !Sub "rds.${AWS::Region}.amazonaws.com"
+                  - !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                  - !Sub "s3.${AWS::Region}.amazonaws.com"
+                  - !Sub "ecr.${AWS::Region}.amazonaws.com"
+                  - !Sub "sns.${AWS::Region}.amazonaws.com"
+                  - !Sub "sqs.${AWS::Region}.amazonaws.com"
+          # Grants are created by AWS services for their own resources only (RDS, ECR, Secrets Manager).
+          - Sid: KeyGrantsForAwsResources
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: kms:CreateGrant
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService:
+                  - !Sub "rds.${AWS::Region}.amazonaws.com"
+                  - !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                  - !Sub "ecr.${AWS::Region}.amazonaws.com"
+              Bool:
+                kms:GrantIsForAWSResource: "true"
+          # Service producers writing to the encrypted topic and queue: alarm actions, rules (task and
+          # rotation failures, dead letters) and schedules (dead letters).
+          - Sid: AwsServiceProducers
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - scheduler.amazonaws.com
+            Action:
+              - kms:GenerateDataKey*
+              - kms:Decrypt
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Tags:
+        - Key: Name
+          Value: !Sub "kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"
+
+  KeyAliasDev:
+    Type: AWS::KMS::Alias
+    Condition: IsDev
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      AliasName: !Sub "alias/kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"
+      TargetKeyId: !Ref KeyDev
+
+  KeyProd:
+    Type: AWS::KMS::Key
+    Condition: IsProd
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "Main CMK of ${Context} ecs backend (${EnvironmentType})"
+      Enabled: true
+      EnableKeyRotation: true
+      PendingWindowInDays: !Ref KmsDeletionWindowDays
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: !Sub "kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"
+        Statement:
+          # Administration: team key-admin actions (no kms:*).
+          - Sid: KeyAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Describe*
+              - kms:PutKeyPolicy
+              - kms:Create*
+              - kms:Update*
+              - kms:Enable*
+              - kms:RevokeGrant
+              - kms:List*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:RetireGrant
+              - kms:RotateKeyOnDemand
+            Resource: "*"
+          # Usage: IAM policies of this account grant data-plane use, only through the services that use
+          # this key in the Region (database, secrets, ingestion bucket, registry, topic, queue).
+          - Sid: KeyUsageViaServices
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService:
+                  - !Sub "rds.${AWS::Region}.amazonaws.com"
+                  - !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                  - !Sub "s3.${AWS::Region}.amazonaws.com"
+                  - !Sub "ecr.${AWS::Region}.amazonaws.com"
+                  - !Sub "sns.${AWS::Region}.amazonaws.com"
+                  - !Sub "sqs.${AWS::Region}.amazonaws.com"
+          # Grants are created by AWS services for their own resources only (RDS, ECR, Secrets Manager).
+          - Sid: KeyGrantsForAwsResources
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: kms:CreateGrant
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService:
+                  - !Sub "rds.${AWS::Region}.amazonaws.com"
+                  - !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                  - !Sub "ecr.${AWS::Region}.amazonaws.com"
+              Bool:
+                kms:GrantIsForAWSResource: "true"
+          # Service producers writing to the encrypted topic and queue: alarm actions, rules (task and
+          # rotation failures, dead letters) and schedules (dead letters).
+          - Sid: AwsServiceProducers
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - scheduler.amazonaws.com
+            Action:
+              - kms:GenerateDataKey*
+              - kms:Decrypt
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Tags:
+        - Key: Name
+          Value: !Sub "kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"
+
+  KeyAliasProd:
+    Type: AWS::KMS::Alias
+    Condition: IsProd
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AliasName: !Sub "alias/kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"
+      TargetKeyId: !Ref KeyProd
+
+  # ---------------------------------------------------------
+  # Alerts topic: alarms and error events by e-mail
+  # ---------------------------------------------------------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "sns-${StrippedRegion}-${Context}-ecs-alerts-${EnvironmentType}"
+      KmsMasterKeyId: !If [IsProd, !GetAtt KeyProd.Arn, !GetAtt KeyDev.Arn]
+
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Id: AlertsTopicPolicy
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*"
+          - Sid: AllowEventBridgeRules
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/*"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal:
+              AWS: "*"
+            Action:
+              - sns:Publish
+              - sns:Subscribe
+            Resource: !Ref AlertsTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # The recipient confirms the subscription from the e-mail the first time. An empty AlertEmail creates none.
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------------------------------------------------------
+  # Dead-letter queue of the ingest rule, the failure rules and the NAT schedules and function
+  # ---------------------------------------------------------
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "sqs-${StrippedRegion}-${Context}-ecs-dlq-${EnvironmentType}"
+      KmsMasterKeyId: !If [IsProd, !GetAtt KeyProd.Arn, !GetAtt KeyDev.Arn]
+      KmsDataKeyReusePeriodSeconds: 300
+      MessageRetentionPeriod: 1209600
+
+  DeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref DeadLetterQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Id: DeadLetterQueuePolicy
+        Statement:
+          - Sid: AllowEventBridgeRules
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/*"
+          - Sid: AllowSchedulerSchedules
+            Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/*"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal:
+              AWS: "*"
+            Action: sqs:*
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  DeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-dlq-not-empty-${EnvironmentType}"
+      AlarmDescription: A message reached the dead-letter queue (a rule target or a schedule failed)
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+Outputs:
+  KmsKeyArn:
+    Description: ARN of the environment key
+    Value: !If [IsProd, !GetAtt KeyProd.Arn, !GetAtt KeyDev.Arn]
+
+  AlertTopicArn:
+    Description: ARN of the alerts topic
+    Value: !Ref AlertsTopic
+
+  DeadLetterQueueArn:
+    Description: ARN of the dead-letter queue
+    Value: !GetAtt DeadLetterQueue.Arn

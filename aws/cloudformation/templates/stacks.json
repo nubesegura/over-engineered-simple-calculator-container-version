@@ -1,0 +1,100 @@
+{
+  "description": "Stack registry of this repository: two root stacks per environment (foundation, then app), each with nested stacks in deploy order. Static values live only in parameters/<env>-us-east-2.json (one file, each root takes the names it declares). Values between nested stacks are passed as parameters by the root template; values from the foundation root to the app root are read from the foundation outputs by the deploy script and passed as typed app parameters (no Export/ImportValue). mustNotExist names must be absent before the first deploy of an environment (checked only while the root stack does not exist; secrets also with planned deletion).",
+  "repository": "over-engineered-simple-calculator-container-version",
+  "artifactsBucketParameter": "/addons/org/sam-artifacts/bucket-name",
+  "artifactsPrefixPattern": "{repository}/{env}",
+  "albAccessLogsBucketParameter": null,
+  "roots": {
+    "foundation": {
+      "template": "templates/root-foundation.yaml",
+      "runtimeParameters": ["AlertEmail", "MigrationImageTag"],
+      "nestedStacks": [
+        {"logicalId": "SecurityStack", "template": "templates/nested/security.yaml"},
+        {"logicalId": "NetworkStack", "template": "templates/nested/network.yaml"},
+        {"logicalId": "SchedulerStack", "template": "templates/nested/scheduler.yaml", "sam": true},
+        {"logicalId": "RegistryStack", "template": "templates/nested/registry.yaml"},
+        {"logicalId": "StorageStack", "template": "templates/nested/storage.yaml"},
+        {"logicalId": "DatabaseStack", "template": "templates/nested/database.yaml"},
+        {"logicalId": "RotationStack", "template": "templates/nested/rotation.yaml", "sam": true},
+        {"logicalId": "ClusterStack", "template": "templates/nested/cluster.yaml"},
+        {"logicalId": "CacheStack", "template": "templates/nested/cache.yaml"}
+      ],
+      "outputs": [
+        "VpcId", "PublicSubnetIds", "PrivateSubnetIds",
+        "AlbSecurityGroupId", "SvcSecurityGroupId", "JobSecurityGroupId",
+        "KmsKeyArn", "AlertTopicArn", "DeadLetterQueueArn",
+        "ClusterArn",
+        "RepositoryUriAdd", "RepositoryUriSub", "RepositoryUriMul", "RepositoryUriDiv", "RepositoryUriHistory", "RepositoryUriIngest",
+        "DbEndpointAddress", "DbPort", "DbName", "DbInstanceIdentifier", "AppSecretArn",
+        "RedisEndpointAddress", "RedisPort",
+        "IngestBucketName", "IngestBucketArn",
+        "MigrateTaskDefinitionArn", "NatSchedulerFunctionName", "DefaultSecurityGroupId"
+      ]
+    },
+    "app": {
+      "template": "templates/root-app.yaml",
+      "runtimeParameters": ["ImageTag", "CognitoUserPoolId", "CognitoAppClientId"],
+      "nestedStacks": [
+        {"logicalId": "EdgeStack", "template": "templates/nested/edge.yaml"},
+        {"logicalId": "ServicesStack", "template": "templates/nested/services.yaml"},
+        {"logicalId": "IngestionStack", "template": "templates/nested/ingestion.yaml"},
+        {"logicalId": "AlarmsStack", "template": "templates/nested/alarms.yaml"}
+      ]
+    }
+  },
+  "environments": {
+    "dev": {
+      "region": "us-east-2",
+      "parameters": "parameters/dev-us-east-2.json",
+      "rootStacks": {
+        "foundation": "stk-useast2-oecalc-ecs-foundation-dev",
+        "app": "stk-useast2-oecalc-ecs-app-dev"
+      }
+    },
+    "prod": {
+      "region": "us-east-2",
+      "parameters": "parameters/prod-us-east-2.json",
+      "rootStacks": {
+        "foundation": "stk-useast2-oecalc-ecs-foundation-prod",
+        "app": "stk-useast2-oecalc-ecs-app-prod"
+      }
+    }
+  },
+  "certificateParameter": {
+    "dev": "/oecalc/dev/api-certificate-arn",
+    "prod": "/oecalc/prod/api-certificate-arn"
+  },
+  "apiContractParameters": {
+    "dev": ["/oecalc/dev/api-backends/ecs/dns-name", "/oecalc/dev/api-backends/ecs/hosted-zone-id"],
+    "prod": ["/oecalc/prod/api-backends/ecs/dns-name", "/oecalc/prod/api-backends/ecs/hosted-zone-id"]
+  },
+  "webAclArnParameter": {
+    "dev": null,
+    "prod": ""
+  },
+  "mustNotExist": {
+    "dev": {
+      "secrets": ["sm-useast2-oecalc-ecs-app-dev"],
+      "ssmParameters": ["/oecalc/dev/api-backends/ecs/dns-name", "/oecalc/dev/api-backends/ecs/hosted-zone-id"],
+      "kmsAliases": ["alias/kms-useast2-oecalc-ecs-data-dev"]
+    },
+    "prod": {
+      "secrets": ["sm-useast2-oecalc-ecs-app-prod"],
+      "ssmParameters": ["/oecalc/prod/api-backends/ecs/dns-name", "/oecalc/prod/api-backends/ecs/hosted-zone-id"],
+      "kmsAliases": ["alias/kms-useast2-oecalc-ecs-data-prod"]
+    }
+  },
+  "prodStackPolicies": {
+    "foundation": {
+      "root": "stack-policy-foundation-prod.json",
+      "SecurityStack": "stack-policy-foundation-prod.json",
+      "StorageStack": "stack-policy-foundation-prod.json",
+      "DatabaseStack": "stack-policy-foundation-prod.json",
+      "RotationStack": "stack-policy-foundation-prod.json"
+    },
+    "app": {
+      "root": "stack-policy-app-prod.json",
+      "EdgeStack": "stack-policy-app-prod.json"
+    }
+  }
+}

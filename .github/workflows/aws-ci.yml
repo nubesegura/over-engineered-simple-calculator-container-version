@@ -1,0 +1,311 @@
+name: AWS CI
+
+# Isolated CI quality gate for AWS assets (Python application and Lambda packages, CloudFormation and SAM
+# templates, Terraform and Terragrunt reference, deployment script tests). Offline: no AWS credentials.
+# Pull requests reach it through ci.yml, and the deploy workflows reach it through ci.yml too
+# (workflow_call); it has no push trigger of its own, so a push is gated only by the deploy workflow.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Every run gets its own group from the run id: it never waits for, never replaces and is never
+# cancelled by another run, so no pending push or deploy run is dropped. On pull requests ci.yml
+# calls this workflow, and a newer push to the pull request cancels that whole run.
+concurrency:
+  group: aws-ci-run-${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.14"
+  TERRAFORM_VERSION: "1.16.2"
+  TERRAGRUNT_VERSION: "1.1.5"
+  TFLINT_VERSION: "0.64.0"
+
+jobs:
+  python-backend:
+    name: AWS Python backend (lint, types, layers, tests with PostgreSQL 17)
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: aws/src/backend/calculator_core
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres # throwaway database of the job
+          POSTGRES_DB: calculator_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/calculator_test
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            aws/src/backend/calculator_core/requirements.txt
+            aws/src/backend/calculator_core/requirements-dev.txt
+
+      - name: Install Dependencies
+        run: pip install -r requirements-dev.txt -e .
+
+      - name: Ruff (lint and format)
+        run: |
+          ruff check ..
+          ruff format --check ..
+
+      - name: Mypy (strict)
+        run: |
+          mypy
+          # One by one: every entrypoint module is named `main`.
+          for entry in ../services/*/main.py; do mypy "$entry"; done
+
+      - name: Import Linter (hexagonal layers)
+        env:
+          PYTHONPATH: src
+        run: lint-imports
+
+      - name: Pytest (coverage >= 85%, PostgreSQL 17)
+        run: pytest
+
+  python-lambdas:
+    name: AWS Python ${{ matrix.folder }} (lint, types, tests)
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: [scheduler, rotation]
+    defaults:
+      run:
+        working-directory: aws/src/${{ matrix.folder }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: aws/src/${{ matrix.folder }}/requirements-dev.txt
+
+      - name: Install Dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Ruff (lint and format)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Mypy (strict)
+        run: mypy
+
+      - name: Pytest (coverage >= 85%)
+        run: pytest
+
+  iac:
+    name: AWS IaC (Terraform and Terragrunt reference, offline)
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup IaC Tooling
+        uses: ./.github/actions/setup-iac
+        with:
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+          terragrunt-version: ${{ env.TERRAGRUNT_VERSION }}
+          tflint-version: ${{ env.TFLINT_VERSION }}
+
+      - name: Terraform Format
+        run: terraform fmt -check -recursive aws/terraform
+
+      - name: Terragrunt HCL Format
+        working-directory: aws/terraform/environments
+        run: terragrunt hcl fmt --check
+
+      - name: Validate mandatory tags in root.hcl
+        working-directory: aws/terraform/environments
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          for key in team-owner project-name app-name repo-name env-type; do
+            if ! grep -qE "^\s*\"$key\"\s*=" root.hcl; then
+              echo "::error file=aws/terraform/environments/root.hcl::Mandatory tag '$key' is missing from mandatory_tags"
+              exit 1
+            fi
+          done
+          if ! grep -qE "\"repo-name\"\s*=\s*\"$REPO_NAME\"" root.hcl; then
+            echo "::error file=aws/terraform/environments/root.hcl::Tag 'repo-name' does not match the repository name ($REPO_NAME)"
+            exit 1
+          fi
+          echo "Mandatory tags present; repo-name = $REPO_NAME"
+
+      - name: Validate S3 remote state
+        working-directory: aws/terraform/environments
+        run: |
+          if ! grep -qE '^\s*backend\s*=\s*"s3"' root.hcl; then
+            echo "::error file=aws/terraform/environments/root.hcl::The S3 remote_state backend is missing or commented out"
+            exit 1
+          fi
+          echo "S3 remote state configured"
+
+      - name: Terraform Validate (every module)
+        run: |
+          set -euo pipefail
+          # Each module is validated in a clean copy, without its lock file, so the working tree stays untouched.
+          work="$RUNNER_TEMP/terraform-modules"
+          rm -rf "$work"
+          mkdir -p "$work"
+          for module in aws/terraform/modules/*/; do
+            name="$(basename "$module")"
+            echo "Validating $name"
+            mkdir "$work/$name"
+            tar -C "$module" --exclude=.terraform --exclude=.terraform.lock.hcl -cf - . | tar -C "$work/$name" -xf -
+            terraform -chdir="$work/$name" init -backend=false -input=false
+            terraform -chdir="$work/$name" validate
+          done
+
+      - name: TFLint (every module)
+        run: tflint --recursive --chdir aws/terraform/modules
+
+  # Offline: no AWS credentials. Tools are pinned and hash-locked; checkov reads the skips declared in each
+  # resource Metadata. The two root templates (foundation and app) and every nested template are checked.
+  cloudformation:
+    name: AWS CloudFormation (cfn-lint, sam validate, checkov, tags)
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Pinned Tools
+        run: |
+          # Separate venvs: checkov and aws-sam-cli pin different boto3 versions. Every install is
+          # hash-locked (aws/scripts/locks); the top-level pins live in the matching .in files.
+          # cfn-lint is 1.53.3 (aws/scripts/locks/cfn.in), the version aws-sam-cli 1.167.0 allows: newer
+          # aws-sam-cli releases need a newer cfn-lint. Re-test the templates on every bump.
+          python -m venv "$RUNNER_TEMP/cfn-venv"
+          "$RUNNER_TEMP/cfn-venv/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes -r aws/scripts/locks/requirements-cfn.txt
+          python -m venv "$RUNNER_TEMP/checkov-venv"
+          "$RUNNER_TEMP/checkov-venv/bin/python" -m pip install --disable-pip-version-check \
+            --require-hashes -r aws/scripts/locks/requirements-checkov.txt
+          echo "$RUNNER_TEMP/cfn-venv/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/checkov-venv/bin" >> "$GITHUB_PATH"
+
+      - name: cfn-lint
+        run: |
+          set -euo pipefail
+          cfn-lint --regions us-east-2 -- \
+            aws/cloudformation/templates/root-*.yaml aws/cloudformation/templates/nested/*.yaml
+
+      - name: SAM Validate (lint)
+        env:
+          AWS_DEFAULT_REGION: us-east-2
+          AWS_ACCESS_KEY_ID: dummy
+          AWS_SECRET_ACCESS_KEY: dummy
+        run: |
+          set -euo pipefail
+          for template in aws/cloudformation/templates/root-*.yaml aws/cloudformation/templates/nested/*.yaml; do
+            sam validate --lint --region us-east-2 --template-file "$template"
+          done
+
+      # Informational: only the organization custom rules (custom-rules-scan workflow) gate CI.
+      - name: Checkov
+        run: checkov -d aws/cloudformation/templates --framework cloudformation --compact --quiet --soft-fail
+
+      # The tags of every parameter file must carry the name of this repository (no AWS call).
+      - name: Parameter files tag repo-name with the repository name
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(aws/cloudformation/parameters/*.json)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No parameter files found in aws/cloudformation/parameters"
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            actual=$(jq -r '.Tags["repo-name"] // empty' "$file")
+            if [ "$actual" != "$REPO_NAME" ]; then
+              echo "::error file=$file::Tag 'repo-name' does not match the repository name ($REPO_NAME)"
+              exit 1
+            fi
+          done
+          echo "repo-name = $REPO_NAME in ${#files[@]} parameter files"
+
+  # Account ids and ARN values stay out of versioned files; the script holds the rules, the exclusions
+  # and its own negative test.
+  identifiers:
+    name: No account ids or ARN values
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: No identifiers
+        run: bash scripts/ci/no_identifiers.sh
+
+  scripts:
+    name: AWS deploy scripts and template tests (ruff, mypy, pytest)
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: aws/scripts
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            aws/scripts/requirements.txt
+            aws/scripts/requirements-dev.txt
+
+      - name: Install Dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Ruff (lint and format)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Mypy (strict)
+        run: mypy .
+
+      - name: Pytest (scripts and template tests, coverage >= 85%)
+        run: pytest

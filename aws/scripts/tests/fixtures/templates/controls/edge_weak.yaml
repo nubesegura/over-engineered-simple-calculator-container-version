@@ -1,0 +1,79 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  WebAclArn:
+    Type: String
+Resources:
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internal
+      Type: application
+      IpAddressType: dualstack
+      LoadBalancerAttributes:
+        - Key: access_logs.s3.enabled
+          Value: "true"
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS-1-2-2017-01
+      DefaultActions:
+        - Type: forward
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+  TargetGroupAdd:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Protocol: HTTP
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+  OpenRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      Priority: 10
+      Actions:
+        - Type: forward
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: [/x]
+  TokenRuleAdd:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      Priority: 100
+      Actions:
+        - Type: forward
+          Order: 1
+        - Type: jwt-validation
+          Order: 2
+          JwtValidationConfig:
+            Issuer: https://issuer.example.invalid
+            JwksEndpoint: https://issuer.example.invalid/keys
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [POST]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: [/api/v1/add, /api/ecs/v1/add]
+  PreflightRuleAdd:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      Priority: 200
+      Actions:
+        - Type: forward
+      Conditions:
+        - Field: http-request-method
+          HttpRequestMethodConfig:
+            Values: [OPTIONS]
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: [/api/v1/add, /api/ecs/v1/add]

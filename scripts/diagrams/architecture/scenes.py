@@ -1,0 +1,1458 @@
+# ruff: noqa: E501 - page text: each sentence stays on one line so a change shows as one line in a diff
+"""Scenes of the architecture page: nodes, edges and the steps of each scenario, drawn from what is built.
+
+Each node and edge belongs to one scene (its id starts with the scene prefix). build.py hides everything else at
+the start of a scene, so every scene can place its own nodes in the shared zones of layout.py.
+Every claim in a caption must be traceable to templates/, src/, scripts/ or .github/workflows/; the README lists
+the sources and what was left out.
+"""
+
+from typing import Any
+
+from layout import NS, OTH, OUT, A, B, D, R
+
+NODES: dict[str, dict[str, Any]] = {}
+EDGES: dict[str, dict[str, Any]] = {}
+SCENES: list[dict[str, Any]] = []
+_scene = ""
+
+
+def begin(scene_id: str) -> None:
+    global _scene
+    _scene = scene_id
+
+
+def node(
+    nid: str,
+    slot: dict[str, int],
+    kind: str,
+    icon: str,
+    title: str,
+    sub: str,
+    detail: str,
+    **kw: Any,
+) -> None:
+    if nid in NODES:
+        raise ValueError(f"duplicate node {nid}")
+    NODES[nid] = {
+        **slot,
+        "kind": kind,
+        "icon": icon,
+        "title": title,
+        "sub": sub,
+        "detail": detail,
+        "scene": _scene,
+        **kw,
+    }
+
+
+def edge(eid: str, a: str, b: str, kind: str, label: str = "", **kw: Any) -> None:
+    if eid in EDGES:
+        raise ValueError(f"duplicate edge {eid}")
+    e: dict[str, Any] = {"from": a, "to": b, "kind": kind, "scene": _scene, **kw}
+    if label:
+        e["label"] = label
+    EDGES[eid] = e
+
+
+def scene(
+    tab: str,
+    desc: str,
+    steps: list[dict[str, Any]],
+    late: tuple[str, ...] = (),
+    start: dict[str, Any] | None = None,
+) -> None:
+    SCENES.append(
+        {
+            "id": _scene,
+            "tab": tab,
+            "desc": desc,
+            "steps": steps,
+            "late": list(late),
+            "startDelta": start or {},
+        }
+    )
+
+
+def step(title: str, text: str, **kw: Any) -> dict[str, Any]:
+    return {"title": title, "text": text, **kw}
+
+
+OPS = ("add", "sub", "mul", "div", "hist")
+OWNER_DOUBT = "templates/edge.yaml, modules/edge and docs/ name the webpage repository as its owner; destroy-dev.yml and README.md name shared-resources."
+
+# Shared texts of nodes that appear in several scenes.
+T_BROWSER = "The web page of the webpage repository, running in the browser. It sends the Cognito ID token of the signed-in user in the Authorization header."
+T_COG = "User pool of the webpage repository. Its pool id and app client id reach this repository as the GitHub variables COGNITO_USER_POOL_ID and COGNITO_APP_CLIENT_ID. The load balancer downloads the public keys (JWKS) of the pool over 443."
+T_ALB = "alb-useast2-oecalc-api-<env> (edge stack), internet-facing in the two public subnets. HTTPS 443 with ELBSecurityPolicy-TLS13-1-2-2021-06 and the certificate named by /oecalc/<env>/api-certificate-arn; HTTP 80 only redirects (301). Two rules per service: preflight (OPTIONS, no token) and token (jwt-validation, then forward over HTTPS to port 8443). Anything else: a JSON 404. Drops invalid header fields; access logs go to the ALB log bucket; deletion protection in prod."
+T_NAT = "nat-useast2-oecalc-<env> in public subnet a with the fixed Elastic IP eip-useast2-oecalc-nat-<env>. Created at 08:00 and deleted at 22:00 (America/Panama) by the scheduler function, so neither CloudFormation nor Terraform owns it. Private tasks reach ECR, Secrets Manager, SNS and CloudWatch Logs through it; S3 goes through the free gateway endpoint."
+T_SEC = "sm-useast2-oecalc-app-<env> (rotation stack): credential of the limited database user calc_app, alternating with calc_app_clone, rotated every 3 days. The task roles of the services and of the ingest job may read this secret and nothing else from Secrets Manager. No VPC endpoint: the API is reached through the NAT."
+T_DB = "rds-useast2-oecalc-<env>: PostgreSQL 17, db.t4g.micro, gp3 20 GB, Single-AZ (owner-accepted), encrypted with the environment key, rds.force_ssl=1, private subnets. Port 5432 only from the services and jobs security groups. Master password managed by RDS in Secrets Manager."
+T_REDIS = "ElastiCache replication group ccl-useast2-oecalc-<env> (cache stack): Redis OSS 7.1, one cache.t4g.micro node, no failover, TLS in transit, encrypted at rest, port 6379 only from the services security group. Only the CloudFormation path deploys it: Terraform has no cache unit, so there REDIS_HOST is not set and the cache is off (X-Cache: BYPASS)."
+T_SNS = "sns-useast2-oecalc-alerts-<env> (security stack), encrypted with the environment key. Publishers: CloudWatch alarms and EventBridge rules of the account (topic policy) and the task roles. One email subscription (secret SUPPORT_EMAIL), confirmed once by the owner."
+T_MAIL = "The support mailbox of the owner (GitHub secret SUPPORT_EMAIL, never written in the repository). Receives every alarm and alert of the environment."
+
+
+def svc_detail(op: str) -> str:
+    name = "history" if op == "hist" else op
+    image = "history" if op == "hist" else "calc-" + op
+    return f"ECS service ecss-useast2-oecalc-{name}-<env> (services stack): one Fargate task (arm64, 0.25 vCPU, 0.5 GB, read-only root) of task definition ecst-useast2-oecalc-{name}-<env>, image {image} from ECR. HTTPS on 8443 with a self-signed certificate made at start. Private subnets, security group sgp-useast2-oecalc-svc-<env>, no public IP. Its task role reads the application secret and publishes alerts only."
+
+
+# =====================================================================================================
+# 1. API request
+# =====================================================================================================
+begin("request")
+node("q_br", OUT(372), "client", "client-light", "Browser", "with ID token", T_BROWSER)
+node(
+    "q_dns",
+    OTH(200),
+    "edge",
+    "route-53",
+    "API DNS name",
+    "weighted DNS",
+    "Other repository. The API host name is api.<web page host>; a weighted Route 53 record sends it to this backend or another one. This backend publishes its load balancer in /oecalc/<env>/api-backends/ecs/dns-name and hosted-zone-id. "
+    + OWNER_DOUBT,
+)
+node("q_cog", OTH(640), "auth", "cognito", "Cognito pool", "token keys", T_COG)
+node(
+    "q_alb", {**A(200), "h": 400}, "edge", "alb", "Load balancer", "ALB, HTTPS 443\n10 rules", T_ALB
+)
+node("q_nat", A(120), "edge", "nat", "NAT gateway", "08:00 to 22:00", T_NAT)
+for i, op in enumerate(OPS):
+    label = "history" if op == "hist" else op
+    node(
+        f"q_{op}",
+        NS(i),
+        "compute",
+        "ecs-task",
+        f"{label} service",
+        "1 Fargate task",
+        svc_detail(op),
+    )
+node("q_redis", D(196), "data", "elasticache-for-redis", "Redis cache", "TLS 6379", T_REDIS)
+node("q_db", D(372), "data", "rds", "PostgreSQL 17", "RDS instance", T_DB)
+node("q_sec", R(120), "data", "secrets-manager", "Secrets Manager", "application secret", T_SEC)
+edge("q_br_dns", "q_br", "q_dns", "call", "DNS", fromSide="t", toSide="l", labelAt=0.3)
+edge(
+    "q_br_alb",
+    "q_br",
+    "q_alb",
+    "call",
+    "HTTPS 443",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.5,
+    toAt=0.5,
+    labelAt=0.3,
+)
+edge(
+    "q_alb_cog",
+    "q_alb",
+    "q_cog",
+    "call",
+    "JWKS",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.92,
+    labelAt=0.6,
+)
+for i, op in enumerate(OPS):
+    edge(
+        f"q_alb_{op}",
+        "q_alb",
+        f"q_{op}",
+        "call",
+        "path rule" if op == "add" else "",
+        fromSide="r",
+        toSide="l",
+        fromAt=round((224 + 88 * i - 200) / 400, 3),
+        labelAt=0.3,
+    )
+edge(
+    "q_add_nat",
+    "q_add",
+    "q_nat",
+    "call",
+    "443",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.2,
+    via=[[680, 207.2], [680, 148]],
+    labelAt=0.85,
+)
+edge(
+    "q_nat_sec",
+    "q_nat",
+    "q_sec",
+    "call",
+    "read secret",
+    fromSide="t",
+    toSide="t",
+    fromAt=0.85,
+    via=[[521.4, 62], [1262, 62]],
+    labelAt=0.5,
+)
+edge(
+    "q_add_redis",
+    "q_add",
+    "q_redis",
+    "call",
+    "GET / SET",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.5,
+    toAt=0.5,
+    labelAt=0.5,
+)
+edge(
+    "q_add_db",
+    "q_add",
+    "q_db",
+    "call",
+    "INSERT, TLS",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.8,
+    toAt=0.25,
+    via=[[930, 240.8], [930, 386]],
+    labelAt=0.75,
+)
+edge(
+    "q_hist_db",
+    "q_hist",
+    "q_db",
+    "call",
+    "SELECT",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.2,
+    toAt=0.75,
+    via=[[942, 559.2], [942, 414]],
+    labelAt=0.3,
+)
+scene(
+    "1. API request",
+    "A calculation from the browser to the cache and the database and back. The DNS record and the user pool belong to other repositories; everything else is built here.",
+    [
+        step(
+            "The browser looks up the API name",
+            "The web page calls api.<web page host>. The weighted record of the other repository answers with the load balancer of the backend that has weight; this one is registered as ecs.",
+            flow=["q_br_dns", "~q_br_dns"],
+        ),
+        step(
+            "HTTPS to the load balancer",
+            "The request reaches the internet-facing load balancer on port 443 (TLS 1.3, TLS 1.2 fallback) with the ID token in the Authorization header. Plain HTTP on port 80 is only redirected.",
+            flow=["q_br_alb"],
+        ),
+        step(
+            "The load balancer checks the token",
+            "The token rule of /api/v1/add runs jwt-validation first: signature against the pool keys, issuer, aud equal to the app client id and token_use equal to id. The tasks never verify tokens.",
+            flow=["q_alb_cog", "~q_alb_cog"],
+            pulse=["q_alb"],
+        ),
+        step(
+            "The path picks the service",
+            "POST /api/v1/add (or /api/ecs/v1/add) is forwarded over HTTPS to the add task on port 8443. The task certificate is self-signed and the load balancer does not validate it.",
+            flow=["q_alb_add"],
+        ),
+        step(
+            "The task holds the database password",
+            "Before its first query a task reads the application secret through the NAT gateway (no VPC endpoint). After a rotation the pool reconnects with the current version.",
+            flow=["q_add_nat", "q_nat_sec", "~q_nat_sec", "~q_add_nat"],
+        ),
+        step(
+            "The cache is asked first",
+            "The key is calc:global:add:<a>:<b>, operands normalized. A HIT returns the stored result; a MISS computes it and stores it for one hour. The cache has a 200 ms timeout and never fails a request.",
+            flow=["q_add_redis", "~q_add_redis"],
+            nodes={"q_redis": {"badge": "HIT / MISS", "bk": "info"}},
+        ),
+        step(
+            "The calculation is saved",
+            "Hit or miss, the task inserts the row as the limited user calc_app over TLS, and answers only after the row is stored: a 500 that can be retried is preferred over a 200 that never reaches the history.",
+            flow=["q_add_db", "~q_add_db"],
+            nodes={"q_redis": {"badge": ""}},
+        ),
+        step(
+            "The answer goes back",
+            "200 with the result and backend ecs, plus the header X-Cache: HIT, MISS or BYPASS, travels back through the load balancer. Every response carries the allowed CORS origin of the environment.",
+            flow=["~q_alb_add", "~q_br_alb"],
+        ),
+        step(
+            "Other operations and the history",
+            "sub, mul and div are their own services and work the same way. GET /api/v1/history goes to the history service, which reads saved calculations page by page (at most 100) and does not use the cache.",
+            flow=[["q_alb_sub", "q_alb_mul", "q_alb_div", "q_alb_hist"], "q_hist_db", "~q_hist_db"],
+        ),
+    ],
+)
+
+# =====================================================================================================
+# 2. CSV ingestion
+# =====================================================================================================
+begin("ingest")
+node(
+    "i_up",
+    OUT(56),
+    "client",
+    "user-light",
+    "Uploader",
+    "writes a CSV",
+    "Whoever may write to the bucket under incoming/. This repository does not define the uploader: there is no upload API.",
+)
+node("i_mail", OUT(762), "client", "email-light", "Mailbox", "support email", T_MAIL)
+node(
+    "i_s3",
+    R(56),
+    "data",
+    "s3-bucket",
+    "Ingestion bucket",
+    "incoming/*.csv",
+    "bckt-useast2-oecalc-ecs-ingest-<account-id>-<env> (storage stack): KMS-encrypted, versioned, Block Public Access, TLS-only policy, EventBridge notifications on. Prefixes incoming/, processed/, rejected/ and reports/; the last three expire after 30 days in dev (90, 90 and 180 in prod).",
+)
+node(
+    "i_evb",
+    R(372),
+    "ops",
+    "eventbridge-rule",
+    "Ingest rule",
+    "Object Created",
+    "evr-useast2-oecalc-ingest-<env> (ingestion stack): S3 Object Created events of this bucket with a key matching incoming/*.csv. Target: one Fargate task of the ingest task definition in the private subnets, with INGEST_BUCKET and INGEST_KEY set from the event; 2 retries. Its role may run only that task definition and pass its two roles.",
+)
+node(
+    "i_task",
+    NS(2),
+    "compute",
+    "ecs-task",
+    "ingest task",
+    "one-off, Fargate",
+    "Task definition ecst-useast2-oecalc-ingest-<env> (ingestion stack), image ingest, jobs security group, no public IP. Its task role may read and delete incoming/ objects, write the result prefixes, read the application secret and publish alerts; it cannot list the bucket.",
+)
+node(
+    "i_vpce",
+    D(284),
+    "edge",
+    "vpc-endpoints",
+    "S3 endpoint",
+    "gateway, free",
+    "vpce-useast2-oecalc-s3-<env> (network stack): gateway endpoint on the private route table, so S3 traffic (ingestion files, image layers) never uses the NAT gateway.",
+)
+node("i_nat", A(372), "edge", "nat", "NAT gateway", "08:00 to 22:00", T_NAT)
+node(
+    "i_sec",
+    {**B(0, 0), "w": 180},
+    "data",
+    "secrets-manager",
+    "Secrets Manager",
+    "application secret",
+    T_SEC,
+)
+node("i_db", D(548), "data", "rds", "PostgreSQL 17", "RDS instance", T_DB)
+node("i_sns", B(2, 0), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
+node(
+    "i_fail",
+    B(4, 0),
+    "ops",
+    "eventbridge-rule",
+    "Task failed",
+    "EventBridge rule",
+    "evr-useast2-oecalc-task-failed-<env> (ingestion stack): any task of the cluster that stops with a non-zero exit code or never starts sends a readable message (group, task, reason, time) to the alerts topic. It covers the ingest and migrate tasks and the service tasks.",
+)
+node(
+    "i_alarm",
+    B(5, 0),
+    "ops",
+    "cw-alarm",
+    "Ingest alarm",
+    "CloudWatch alarm",
+    "alrm-useast2-oecalc-ingest-failed-invocations-<env> (alarms stack): EventBridge could not start the ingest task for an uploaded file (sum above 0 in 5 minutes). Notifies the alerts topic.",
+)
+edge(
+    "i_up_s3",
+    "i_up",
+    "i_s3",
+    "call",
+    "PUT incoming/<file>.csv",
+    fromSide="r",
+    toSide="l",
+    labelAt=0.5,
+)
+edge("i_s3_evb", "i_s3", "i_evb", "event", "Object Created", fromSide="b", toSide="t", labelAt=0.5)
+edge(
+    "i_evb_task",
+    "i_evb",
+    "i_task",
+    "event",
+    "RunTask",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.5,
+    toAt=0.5,
+    labelAt=0.4,
+)
+edge(
+    "i_task_vpce",
+    "i_task",
+    "i_vpce",
+    "call",
+    "S3 API",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.2,
+    toAt=0.5,
+    via=[[923, 383.2], [923, 312]],
+    labelAt=0.25,
+)
+edge(
+    "i_vpce_s3", "i_vpce", "i_s3", "call", "", fromSide="r", toSide="b", toAt=0.2, via=[[1202, 312]]
+)
+edge("i_task_nat", "i_task", "i_nat", "call", "443", fromSide="l", toSide="r", labelAt=0.5)
+edge("i_nat_sec", "i_nat", "i_sec", "call", "read secret", fromSide="b", toSide="t", labelAt=0.6)
+edge(
+    "i_task_db",
+    "i_task",
+    "i_db",
+    "call",
+    "INSERT rows",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.8,
+    toAt=0.5,
+    via=[[940, 416.8], [940, 576]],
+    labelAt=0.6,
+)
+edge(
+    "i_task_sns",
+    "i_task",
+    "i_sns",
+    "alert",
+    "FileRejected",
+    fromSide="b",
+    toSide="t",
+    toAt=0.537,
+    labelAt=0.25,
+)
+edge(
+    "i_sns_mail",
+    "i_sns",
+    "i_mail",
+    "alert",
+    "email",
+    fromSide="b",
+    toSide="r",
+    fromAt=0.2,
+    via=[[741, 790]],
+    labelAt=0.5,
+)
+edge(
+    "i_task_fail",
+    "i_task",
+    "i_fail",
+    "event",
+    "task stopped",
+    fromSide="b",
+    toSide="t",
+    fromAt=0.8,
+    toAt=0.5,
+    via=[[850, 640], [1130, 640]],
+    labelAt=0.6,
+)
+edge("i_fail_sns", "i_fail", "i_sns", "alert", "", fromSide="l", toSide="r")
+edge(
+    "i_evb_alarm",
+    "i_evb",
+    "i_alarm",
+    "data",
+    "FailedInvocations",
+    fromSide="b",
+    toSide="t",
+    toAt=0.268,
+    labelAt=0.5,
+)
+edge(
+    "i_alarm_sns",
+    "i_alarm",
+    "i_sns",
+    "alert",
+    "",
+    fromSide="b",
+    toSide="b",
+    toAt=0.8,
+    via=[[1300, 750], [839, 750]],
+)
+scene(
+    "2. CSV ingestion",
+    "A CSV file dropped in the bucket becomes rows in the database through an event-driven Fargate task; rejected files and failures reach the support mailbox.",
+    [
+        step(
+            "A CSV lands under incoming/",
+            "Someone with write access puts a file under incoming/. The bucket is encrypted with the environment key and sends its object events to EventBridge.",
+            flow=["i_up_s3"],
+        ),
+        step(
+            "EventBridge starts one task",
+            "The ingest rule matches Object Created for incoming/*.csv and runs one Fargate task in the private subnets, passing the bucket and the key as environment variables. It retries twice.",
+            flow=["i_s3_evb", "i_evb_task"],
+        ),
+        step(
+            "The task reads the file",
+            "The task checks the key, reads the object through the S3 gateway endpoint (no NAT traffic) and parses the whole file before saving anything: header, UTF-8, size and row limits.",
+            flow=["i_task_vpce", "i_vpce_s3", "~i_vpce_s3", "~i_task_vpce"],
+        ),
+        step(
+            "Valid rows are saved",
+            "With the application secret (read through the NAT) the task inserts every valid row as calc_app. Invalid rows are skipped and counted; a repeated row creates no duplicate.",
+            flow=["i_task_nat", "i_nat_sec", "~i_nat_sec", "~i_task_nat", "i_task_db"],
+        ),
+        step(
+            "Report and move",
+            "A JSON report goes under reports/, and the file is moved to processed/ or rejected/. The lifecycle rules expire those prefixes later.",
+            flow=["i_task_vpce", "i_vpce_s3"],
+        ),
+        step(
+            "A rejected file is reported",
+            "A wrong header, invalid CSV or a file that is too large saves nothing: the task moves it to rejected/ and publishes FileRejected to the alerts topic, which emails the owner.",
+            flow=["i_task_sns", "i_sns_mail"],
+            nodes={"i_task": {"badge": "REJECTED", "bk": "warn"}},
+        ),
+        step(
+            "An infrastructure failure",
+            "If S3, the secret or the database fails, the task logs the error type, notifies, leaves the file in incoming/ and exits 1. The task failed rule sends a second alert with the stop reason.",
+            flow=["i_task_fail", "i_fail_sns", "i_sns_mail"],
+            nodes={"i_task": {"mode": "down", "badge": "EXIT 1", "bk": "bad"}},
+            alarm=["i_fail"],
+        ),
+        step(
+            "EventBridge cannot start the task",
+            "If EventBridge cannot run the task, the FailedInvocations metric moves and the alarm notifies the topic. No task runs, so no other alert would come.",
+            flow=["i_evb_alarm", "i_alarm_sns", "i_sns_mail"],
+            nodes={
+                "i_task": {"mode": "normal", "badge": ""},
+                "i_alarm": {"badge": "ALARM", "bk": "bad"},
+            },
+            alarm=["i_alarm"],
+        ),
+    ],
+    late=("i_task_sns", "i_sns_mail", "i_task_fail", "i_fail_sns", "i_evb_alarm", "i_alarm_sns"),
+)
+
+# =====================================================================================================
+# 3. Rejected requests
+# =====================================================================================================
+begin("rejected")
+node("j_br", OUT(372), "client", "client-light", "Browser", "web page", T_BROWSER)
+node(
+    "j_waf",
+    OTH(120),
+    "edge",
+    "waf",
+    "WAF web ACL",
+    "prod only",
+    "Regional web ACL of another repository, named by the GitHub variable WAF_ACL_ARN. The edge stack associates it with the load balancer in prod only; dev has no WAF. Its rules are not in this repository.",
+)
+node("j_cog", OTH(560), "auth", "cognito", "Cognito pool", "token keys", T_COG)
+node("j_alb", A(372), "edge", "alb", "Load balancer", "ALB, rules", T_ALB)
+node("j_add", NS(2), "compute", "ecs-task", "add service", "1 Fargate task", svc_detail("add"))
+edge("j_br_alb", "j_br", "j_alb", "call", "HTTPS 443", fromSide="r", toSide="l", labelAt=0.3)
+edge("j_alb_waf", "j_alb", "j_waf", "call", "inspect", fromSide="t", toSide="r", labelAt=0.4)
+edge("j_alb_cog", "j_alb", "j_cog", "call", "JWKS", fromSide="b", toSide="r", labelAt=0.4)
+edge("j_alb_add", "j_alb", "j_add", "call", "forward", fromSide="r", toSide="l", labelAt=0.8)
+scene(
+    "3. Rejected requests",
+    "What is refused, by whom and with which status: the load balancer stops what has no valid token or no route; the task refuses what it cannot calculate.",
+    [
+        step(
+            "Plain HTTP is redirected",
+            "A request on port 80 gets a 301 to HTTPS from the load balancer; nothing reaches a task.",
+            flow=["j_br_alb", "~j_br_alb"],
+            labels={"j_br_alb": "HTTP 80"},
+            nodes={"j_alb": {"badge": "301", "bk": "info"}},
+        ),
+        step(
+            "The CORS preflight passes without a token",
+            "OPTIONS on a service path matches the preflight rule, which forwards without a token. The task answers 204 with the allowed methods and headers, a max age of 600 s and the allowed origin.",
+            flow=["j_br_alb", "j_alb_add", "~j_alb_add", "~j_br_alb"],
+            labels={"j_br_alb": "OPTIONS", "j_alb_add": "preflight"},
+            nodes={"j_alb": {"badge": ""}, "j_add": {"badge": "204", "bk": "ok"}},
+        ),
+        step(
+            "No token or a bad token: 401",
+            "POST without a token, with an expired one, another audience or an access token fails jwt-validation at the load balancer and gets 401. The task never sees it.",
+            flow=["j_br_alb", "j_alb_cog", "~j_alb_cog", "!j_alb_add"],
+            labels={"j_br_alb": "POST", "j_alb_add": "forward"},
+            nodes={"j_alb": {"badge": "401", "bk": "bad"}, "j_add": {"badge": ""}},
+        ),
+        step(
+            "Unknown path: 404 at the edge",
+            'A path that matches no rule gets the listener default: 404 with {"error":{"code":"NOT_FOUND"}}. Only the exact service paths under /api/v1 and /api/ecs/v1 are forwarded.',
+            flow=["j_br_alb", "!j_alb_add"],
+            nodes={"j_alb": {"badge": "404", "bk": "warn"}},
+        ),
+        step(
+            "Bad input: 400 from the task",
+            "Invalid JSON, a missing field, a non-numeric operand, a body over 4096 bytes or a division by zero gets 400 with a code (VALIDATION_ERROR, INVALID_OPERAND, DIVISION_BY_ZERO) and a request id. Logged as a warning, nothing saved.",
+            flow=["j_br_alb", "j_alb_add", "~j_alb_add", "~j_br_alb"],
+            nodes={"j_alb": {"badge": ""}, "j_add": {"badge": "400", "bk": "warn"}},
+        ),
+        step(
+            "Wrong method: 405 from the task",
+            "The token rule forwards any method. GET on /api/v1/add, with a valid token, reaches the task, whose router answers 405 METHOD_NOT_ALLOWED.",
+            flow=["j_br_alb", "j_alb_add", "~j_alb_add", "~j_br_alb"],
+            labels={"j_br_alb": "GET"},
+            nodes={"j_add": {"badge": "405", "bk": "warn"}},
+        ),
+        step(
+            "prod only: the shared WAF",
+            "In prod the shared regional web ACL inspects every request before the listener rules. What it blocks, and with which status, is defined in the other repository.",
+            flow=["j_br_alb", "j_alb_waf", "~j_alb_waf"],
+            labels={"j_br_alb": "HTTPS 443"},
+            nodes={"j_add": {"badge": ""}, "j_waf": {"badge": "PROD", "bk": "info"}},
+        ),
+    ],
+)
+
+# =====================================================================================================
+# 4. Internal failure
+# =====================================================================================================
+begin("failure")
+node("f_br", OUT(372), "client", "client-light", "Browser", "web page", T_BROWSER)
+node("f_mail", OUT(800), "client", "email-light", "Mailbox", "support email", T_MAIL)
+node("f_cog", OTH(560), "auth", "cognito", "Cognito pool", "token keys", T_COG)
+node("f_alb", A(372), "edge", "alb", "Load balancer", "ALB", T_ALB)
+node("f_add", NS(2), "compute", "ecs-task", "add service", "1 Fargate task", svc_detail("add"))
+node("f_redis", D(196), "data", "elasticache-for-redis", "Redis cache", "TLS 6379", T_REDIS)
+node("f_db", D(372), "data", "rds", "PostgreSQL 17", "RDS instance", T_DB)
+node("f_sns", B(2, 1), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
+node(
+    "f_t5",
+    B(2, 0),
+    "ops",
+    "cw-alarm",
+    "Target 5XX",
+    "CloudWatch alarm",
+    "alrm-useast2-oecalc-target-5xx-<env> (alarms stack): the services returned more than 5 responses 5XX in 5 minutes. No traffic counts as not breaching.",
+)
+node(
+    "f_a5",
+    B(0, 0),
+    "ops",
+    "cw-alarm",
+    "Edge 5XX",
+    "CloudWatch alarm",
+    "alrm-useast2-oecalc-alb-5xx-<env> (alarms stack): the load balancer itself returned at least 5 responses 5XX in 5 minutes, for example when it cannot download the token keys.",
+)
+node(
+    "f_dba",
+    B(4, 0),
+    "ops",
+    "cw-alarm",
+    "DB alarms",
+    "3 alarms",
+    "Alarms of the alarms stack on the instance: free storage under 2 GiB, more than 60 connections, CPU above 80 percent. A missing datapoint counts as breaching.",
+)
+edge("f_br_alb", "f_br", "f_alb", "call", "HTTPS 443", fromSide="r", toSide="l", labelAt=0.3)
+edge("f_alb_add", "f_alb", "f_add", "call", "forward", fromSide="r", toSide="l", labelAt=0.5)
+edge(
+    "f_alb_cog",
+    "f_alb",
+    "f_cog",
+    "call",
+    "JWKS",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.85,
+    labelAt=0.4,
+)
+edge(
+    "f_add_redis",
+    "f_add",
+    "f_redis",
+    "call",
+    "GET",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.2,
+    toAt=0.5,
+    via=[[923, 383.2], [923, 224]],
+    labelAt=0.75,
+)
+edge(
+    "f_add_db",
+    "f_add",
+    "f_db",
+    "call",
+    "INSERT",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.5,
+    toAt=0.5,
+    labelAt=0.5,
+)
+edge(
+    "f_add_sns",
+    "f_add",
+    "f_sns",
+    "alert",
+    "error report",
+    fromSide="b",
+    toSide="r",
+    fromAt=0.5,
+    via=[[868, 788]],
+    labelAt=0.3,
+)
+edge(
+    "f_sns_mail",
+    "f_sns",
+    "f_mail",
+    "alert",
+    "email",
+    fromSide="b",
+    toSide="r",
+    fromAt=0.2,
+    via=[[741, 828]],
+    labelAt=0.5,
+)
+edge(
+    "f_add_t5",
+    "f_alb",
+    "f_t5",
+    "data",
+    "5XX of targets",
+    fromSide="b",
+    toSide="t",
+    fromAt=0.8,
+    toAt=0.2,
+    via=[[510, 620], [741, 620]],
+    labelAt=0.4,
+)
+edge("f_t5_sns", "f_t5", "f_sns", "alert", "", fromSide="b", toSide="t")
+edge(
+    "f_alb_a5",
+    "f_alb",
+    "f_a5",
+    "data",
+    "own 5XX",
+    fromSide="b",
+    toSide="t",
+    fromAt=0.3,
+    labelAt=0.5,
+)
+edge(
+    "f_a5_sns", "f_a5", "f_sns", "alert", "", fromSide="b", toSide="l", fromAt=0.5, via=[[450, 764]]
+)
+edge("f_db_dba", "f_db", "f_dba", "data", "metrics", fromSide="b", toSide="t", labelAt=0.5)
+edge(
+    "f_dba_sns",
+    "f_dba",
+    "f_sns",
+    "alert",
+    "",
+    fromSide="b",
+    toSide="r",
+    fromAt=0.5,
+    toAt=0.8,
+    via=[[1130, 775]],
+)
+scene(
+    "4. Internal failure",
+    "What happens when a dependency fails: the cache fails open, the database fails the request with a 500 and an alert, and CloudWatch alarms watch the edge, the targets and the database.",
+    [
+        step(
+            "The cache is down: the request still works",
+            "If Redis does not answer within 200 ms the task logs a warning, computes the result itself and answers 200 with X-Cache: BYPASS. The row is still saved.",
+            flow=[
+                "f_br_alb",
+                "f_alb_add",
+                "!f_add_redis",
+                "f_add_db",
+                "~f_add_db",
+                "~f_alb_add",
+                "~f_br_alb",
+            ],
+            nodes={
+                "f_redis": {"mode": "down", "badge": "DOWN", "bk": "bad"},
+                "f_add": {"badge": "BYPASS", "bk": "info"},
+            },
+        ),
+        step(
+            "The database is down: 500",
+            "Without the database the row cannot be saved, so the task answers 500 INTERNAL_ERROR with a generic message and the request id, never the driver message. The client may retry.",
+            flow=["f_br_alb", "f_alb_add", "!f_add_db", "~f_alb_add", "~f_br_alb"],
+            nodes={
+                "f_redis": {"mode": "normal", "badge": ""},
+                "f_db": {"mode": "down", "badge": "DOWN", "bk": "bad"},
+                "f_add": {"badge": "500", "bk": "bad"},
+            },
+        ),
+        step(
+            "The task reports the error",
+            "The task publishes the error type, its own message and the request id to the alerts topic, which emails the owner. The stack trace stays in the task log.",
+            flow=["f_add_sns", "f_sns_mail"],
+        ),
+        step(
+            "Repeated 5XX raise an alarm",
+            "More than 5 target 5XX responses in 5 minutes set the target 5XX alarm, which notifies the same topic.",
+            flow=["f_add_t5", "f_t5_sns", "f_sns_mail"],
+            nodes={"f_t5": {"badge": "ALARM", "bk": "bad"}},
+            alarm=["f_t5"],
+        ),
+        step(
+            "The database alarms",
+            "Free storage under 2 GiB, more than 60 connections or CPU above 80 percent set one of the three database alarms; a database that stops reporting also does.",
+            flow=["f_db_dba", "f_dba_sns", "f_sns_mail"],
+            nodes={"f_t5": {"badge": ""}, "f_dba": {"badge": "ALARM", "bk": "bad"}},
+            alarm=["f_dba"],
+        ),
+        step(
+            "The token keys cannot be fetched",
+            "The load balancer downloads the pool keys over 443 (egress rule of its security group). If that fails, the load balancer itself answers 500 and no task is reached.",
+            flow=["f_br_alb", "!f_alb_cog", "~f_br_alb"],
+            nodes={
+                "f_db": {"mode": "normal", "badge": ""},
+                "f_add": {"badge": ""},
+                "f_dba": {"badge": ""},
+                "f_alb": {"badge": "500", "bk": "bad"},
+            },
+        ),
+        step(
+            "The edge 5XX alarm",
+            "At least 5 such responses in 5 minutes set the load balancer 5XX alarm. The smoke test of the pipeline sends no valid token, so it cannot catch this case: the alarm does.",
+            flow=["f_alb_a5", "f_a5_sns", "f_sns_mail"],
+            nodes={"f_a5": {"badge": "ALARM", "bk": "bad"}},
+            alarm=["f_a5"],
+        ),
+    ],
+    late=(
+        "f_add_sns",
+        "f_sns_mail",
+        "f_add_t5",
+        "f_t5_sns",
+        "f_alb_a5",
+        "f_a5_sns",
+        "f_db_dba",
+        "f_dba_sns",
+    ),
+)
+
+# =====================================================================================================
+# 5. Resilience
+# =====================================================================================================
+begin("health")
+node(
+    "h_alb",
+    A(372),
+    "edge",
+    "alb",
+    "Load balancer",
+    "health checks",
+    T_ALB
+    + " Target group tg-useast2-oecalc-add-<env>: HTTPS health check on /health every 15 s, 200 expected, 2 checks to healthy, 3 to unhealthy.",
+)
+node(
+    "h_svc",
+    NS(0),
+    "ops",
+    "ecs",
+    "add service",
+    "desired count 1",
+    "ECS service ecss-useast2-oecalc-add-<env>: keeps one task running, 60 s health check grace period, deployment circuit breaker with rollback. The other four services are configured the same way.",
+)
+node("h_old", NS(2), "compute", "ecs-task", "add task", "running revision", svc_detail("add"))
+node(
+    "h_new",
+    NS(4),
+    "compute",
+    "ecs-task",
+    "add task",
+    "replacement",
+    "A new task of the same service, started by ECS in a private subnet. It receives traffic once two health checks pass.",
+)
+node(
+    "h_db",
+    D(372),
+    "data",
+    "rds",
+    "PostgreSQL 17",
+    "Single-AZ",
+    T_DB + " Backups kept 1 day in dev and 15 in prod; final snapshot on delete in prod only.",
+)
+node(
+    "h_hh",
+    B(3, 0),
+    "ops",
+    "cw-alarm",
+    "Healthy hosts",
+    "CloudWatch alarm",
+    "alrm-useast2-oecalc-add-healthy-hosts-<env> (alarms stack), one per service: fewer than 1 healthy target for 3 minutes. Missing data counts as breaching. Each service also has a CPU alarm (above 80 percent for 15 minutes).",
+)
+node("h_sns", B(5, 0), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
+edge("h_alb_old", "h_alb", "h_old", "call", "GET /health", fromSide="r", toSide="l", labelAt=0.5)
+edge(
+    "h_alb_new",
+    "h_alb",
+    "h_new",
+    "call",
+    "GET /health",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.8,
+    via=[[640, 416.8], [640, 576]],
+    labelAt=0.7,
+)
+edge("h_svc_old", "h_svc", "h_old", "control", "stop", fromSide="b", toSide="t", labelAt=0.5)
+edge(
+    "h_svc_new",
+    "h_svc",
+    "h_new",
+    "control",
+    "start",
+    fromSide="r",
+    toSide="r",
+    via=[[900, 224], [900, 576]],
+    labelAt=0.85,
+)
+edge(
+    "h_new_db",
+    "h_new",
+    "h_db",
+    "call",
+    "SQL",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.2,
+    toAt=0.75,
+    via=[[940, 559.2], [940, 414]],
+    labelAt=0.3,
+)
+edge(
+    "h_alb_hh",
+    "h_alb",
+    "h_hh",
+    "data",
+    "HealthyHostCount",
+    fromSide="b",
+    toSide="l",
+    via=[[464, 688]],
+    labelAt=0.6,
+)
+edge("h_hh_sns", "h_hh", "h_sns", "alert", "", fromSide="r", toSide="l")
+scene(
+    "5. Resilience",
+    "How a sick task is replaced, how a bad release rolls itself back, and what has no redundancy on purpose.",
+    [
+        step(
+            "The load balancer checks every task",
+            "Every 15 s the target group calls /health over HTTPS; the route needs no token and writes no log. Three failures in a row mark the task unhealthy and the load balancer stops sending it requests.",
+            flow=["h_alb_old", "~h_alb_old"],
+            nodes={"h_old": {"badge": "HEALTHY", "bk": "ok"}},
+        ),
+        step(
+            "A task stops answering",
+            "The task crashes or hangs. After three failed checks it is unhealthy and the add path has no healthy target.",
+            flow=["!h_alb_old"],
+            nodes={"h_old": {"mode": "down", "badge": "UNHEALTHY", "bk": "bad"}},
+        ),
+        step(
+            "ECS replaces it",
+            "The service keeps one task: it stops the unhealthy one and starts a new task in a private subnet, with a 60 s grace period before health checks count.",
+            flow=[["h_svc_old", "h_svc_new"]],
+            edges={"h_alb_old": "off"},
+            nodes={
+                "h_old": {"mode": "standby", "badge": "STOPPED", "bk": "idle"},
+                "h_new": {"mode": "normal", "badge": "STARTING", "bk": "info"},
+            },
+        ),
+        step(
+            "Traffic returns",
+            "Two passing checks make the new task healthy and the load balancer sends it requests again.",
+            flow=["h_alb_new", "~h_alb_new"],
+            edges={"h_alb_new": "on"},
+            nodes={"h_new": {"badge": "HEALTHY", "bk": "ok"}},
+        ),
+        step(
+            "No healthy target for 3 minutes",
+            "If no task becomes healthy, the healthy hosts alarm of that service notifies the alerts topic. Each of the five services has its own alarm, plus a CPU alarm.",
+            flow=["h_alb_hh", "h_hh_sns"],
+            nodes={"h_hh": {"badge": "ALARM", "bk": "bad"}},
+            alarm=["h_hh"],
+        ),
+        step(
+            "A bad release rolls back",
+            "A deployment registers a new task definition revision. If its tasks never become healthy, the circuit breaker rolls the service back to the last working revision and the deployment fails.",
+            flow=["h_svc_new"],
+            nodes={"h_hh": {"badge": ""}, "h_new": {"badge": "ROLLED BACK", "bk": "warn"}},
+        ),
+        step(
+            "What is not redundant",
+            "One task per service, one cache node without failover and a Single-AZ database (owner-accepted exceptions). An outage of the database zone stops every write until RDS recovers it.",
+            flow=["h_new_db", "~h_new_db"],
+            nodes={"h_new": {"badge": ""}, "h_db": {"badge": "SINGLE-AZ", "bk": "warn"}},
+        ),
+    ],
+    late=("h_alb_new", "h_svc_old", "h_svc_new", "h_alb_hh", "h_hh_sns", "h_new_db"),
+    start={"nodes": {"h_new": {"mode": "hidden"}}},
+)
+
+# =====================================================================================================
+# 6. Operations: NAT schedule and secret rotation
+# =====================================================================================================
+begin("ops")
+node(
+    "o_sch",
+    R(56),
+    "ops",
+    "eventbridge-scheduler",
+    "NAT schedules",
+    "08:00 on, 22:00 off",
+    "evs-useast2-oecalc-nat-on-<env> (cron 0 8) and evs-useast2-oecalc-nat-off-<env> (cron 0 22), time zone America/Panama, 2 retries (scheduler stack). Their role may invoke only the scheduler function.",
+)
+node(
+    "o_fn",
+    R(196),
+    "ops",
+    "lambda-function",
+    "NAT scheduler",
+    "Lambda, outside VPC",
+    "fnc-useast2-oecalc-nat-scheduler-<env> (SAM scheduler stack), Python 3.14 from src/scheduler. Action on: create the NAT gateway with the fixed Elastic IP, wait until available, add the private default route. Action off: delete the route, then the gateway. Idempotent; its role may delete only the gateway tagged with its name.",
+)
+node("o_nat", A(196), "edge", "nat", "NAT gateway", "08:00 to 22:00", T_NAT)
+node(
+    "o_rt",
+    D(100),
+    "edge",
+    "vpc-router",
+    "Private route",
+    "0.0.0.0/0 to NAT",
+    "rtb-useast2-oecalc-private-<env> (network stack). The template declares no default route: the scheduler function adds and removes it with the NAT gateway. The S3 gateway endpoint route is always there.",
+)
+node(
+    "o_task",
+    NS(2),
+    "compute",
+    "ecs-task",
+    "ECS tasks",
+    "services and jobs",
+    "The five services and the one-off ingest and migrate tasks, all in the private subnets without a public IP.",
+)
+node(
+    "o_sm",
+    R(372),
+    "data",
+    "secrets-manager",
+    "Secrets Manager",
+    "two secrets",
+    "The application secret (rotation stack, rotated by the function) and the master secret created by RDS (managed rotation every 3 days, its policy denies reads except to the migrate task, the rotation function and account administrators).",
+)
+node(
+    "o_rot",
+    D(372),
+    "ops",
+    "lambda-function",
+    "DB rotation",
+    "Lambda, private",
+    "fnc-useast2-oecalc-db-rotation-<env> (SAM rotation stack), Python 3.14 from src/rotation, jobs security group. Alternating users: sets a new password on the inactive user with the master credential, tests a login, then makes it current. Schedule: days 1, 4, 7 and so on of the month, window from 14:00 UTC for 8 hours.",
+)
+node("o_db", D(548), "data", "rds", "PostgreSQL 17", "RDS instance", T_DB)
+node(
+    "o_rule",
+    R(520),
+    "ops",
+    "eventbridge-rule",
+    "Rotation failed",
+    "EventBridge rule",
+    "evr-useast2-oecalc-db-rotation-failed-<env> (rotation stack): RotationFailed events of the application or master secret of this environment go to the alerts topic.",
+)
+node(
+    "o_alarm",
+    B(3, 0),
+    "ops",
+    "cw-alarm",
+    "Error alarms",
+    "2 alarms",
+    "alrm-useast2-oecalc-nat-scheduler-errors-<env> and alrm-useast2-oecalc-db-rotation-errors-<env>: any error of the scheduler or the rotation function notifies the alerts topic.",
+)
+node("o_sns", B(5, 0), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
+node("o_mail", OUT(660), "client", "email-light", "Mailbox", "support email", T_MAIL)
+edge("o_sch_fn", "o_sch", "o_fn", "event", "invoke", fromSide="b", toSide="t", labelAt=0.5)
+edge(
+    "o_fn_nat",
+    "o_fn",
+    "o_nat",
+    "control",
+    "create / delete",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.5,
+    toAt=0.5,
+    labelAt=0.75,
+)
+edge(
+    "o_fn_rt",
+    "o_fn",
+    "o_rt",
+    "control",
+    "route",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.2,
+    toAt=0.5,
+    via=[[1146, 207.2], [1146, 128]],
+    labelAt=0.6,
+)
+edge(
+    "o_task_nat",
+    "o_task",
+    "o_nat",
+    "call",
+    "443 out",
+    fromSide="l",
+    toSide="b",
+    via=[[464, 400]],
+    labelAt=0.4,
+)
+edge("o_sm_rot", "o_sm", "o_rot", "event", "", fromSide="l", toSide="r")
+edge("o_rot_db", "o_rot", "o_db", "call", "ALTER ROLE", fromSide="b", toSide="t", labelAt=0.5)
+edge(
+    "o_sm_rule", "o_sm", "o_rule", "event", "RotationFailed", fromSide="b", toSide="t", labelAt=0.5
+)
+edge("o_rule_sns", "o_rule", "o_sns", "alert", "", fromSide="b", toSide="t", fromAt=0.69, toAt=0.5)
+edge("o_alarm_sns", "o_alarm", "o_sns", "alert", "", fromSide="r", toSide="l")
+edge(
+    "o_sns_mail",
+    "o_sns",
+    "o_mail",
+    "alert",
+    "email",
+    fromSide="b",
+    toSide="r",
+    via=[[1300, 750], [300, 750], [300, 688]],
+    labelAt=0.5,
+)
+scene(
+    "6. NAT schedule and rotation",
+    "Two schedules run the environment: the NAT gateway exists only from 08:00 to 22:00 Panama time, and the database credentials rotate every 3 days inside that window.",
+    [
+        step(
+            "08:00: the NAT comes up",
+            "The on schedule invokes the scheduler function, which lives outside the VPC and needs no NAT itself.",
+            flow=["o_sch_fn"],
+            nodes={"o_nat": {"mode": "standby", "badge": "OFF", "bk": "idle"}},
+        ),
+        step(
+            "The gateway and the route",
+            "The function creates the NAT gateway in public subnet a with the fixed Elastic IP, waits until it is available, then adds the default route of the private route table.",
+            flow=["o_fn_nat", "o_fn_rt"],
+            nodes={"o_nat": {"mode": "normal", "badge": "ON", "bk": "ok"}},
+        ),
+        step(
+            "Daytime egress",
+            "Tasks reach ECR, Secrets Manager, SNS and CloudWatch Logs through the NAT. S3 always goes through the gateway endpoint, and the database and the cache are inside the VPC.",
+            flow=["o_task_nat"],
+        ),
+        step(
+            "The application secret rotates",
+            "Every 3 days, inside the 09:00-17:00 Panama window, Secrets Manager calls the rotation function in the private subnets. It sets a new password on the inactive user, tests it and only then makes it current.",
+            flow=["o_sm_rot", "o_rot_db", "~o_rot_db", "~o_sm_rot"],
+        ),
+        step(
+            "The master secret rotates too",
+            "RDS rotates the master password itself every 3 days (managed rotation, no function). Only the migrate task, the rotation function and account administrators may read it.",
+            pulse=["o_sm", "o_db"],
+        ),
+        step(
+            "A failed rotation is reported",
+            "A RotationFailed event of either secret goes to the alerts topic; any error of the scheduler or the rotation function also sets its alarm.",
+            flow=[["o_sm_rule", "o_alarm_sns"], "o_rule_sns", "o_sns_mail"],
+            alarm=["o_rule", "o_alarm"],
+        ),
+        step(
+            "22:00: the NAT goes away",
+            "The off schedule invokes the function again: it deletes the default route first, then the NAT gateway. The Elastic IP stays for the next morning.",
+            flow=["o_sch_fn", "o_fn_rt", "o_fn_nat"],
+            nodes={"o_nat": {"mode": "standby", "badge": "OFF", "bk": "idle"}},
+        ),
+        step(
+            "Night: no way out",
+            "Until 08:00 the private subnets have no internet route: a task that starts cannot pull its image, and a connection that needs a fresh secret fails (no Secrets Manager endpoint, owner-accepted). Running tasks keep their pool.",
+            flow=["!o_task_nat"],
+            nodes={"o_task": {"badge": "NO EGRESS", "bk": "warn"}},
+        ),
+    ],
+    late=("o_sm_rule", "o_rule_sns", "o_alarm_sns", "o_sns_mail"),
+)
+
+# =====================================================================================================
+# 7. Release
+# =====================================================================================================
+begin("release")
+node(
+    "g_gh",
+    OUT(372),
+    "ops",
+    "git-repository-light",
+    "GitHub",
+    "deploy.yml",
+    "The reusable deployment, called after CI by deploy-dev.yml (develop) and deploy-prod.yml (main). It runs on a manual run of those workflows; a push runs it only when the repository variable DEPLOY_ON_PUSH is 'true', otherwise a push runs CI only. One job per environment, never two at once. GitHub has no official AWS icon: generic repository icon.",
+)
+node(
+    "g_role",
+    OTH(372),
+    "auth",
+    "iam-role",
+    "Deploy role",
+    "not in repo",
+    "Role named by the GitHub secret ROLE_ARN, assumed with OpenID Connect. It is not created by this repository (docs/technical.md names it github-actions-terraform-<env>-role).",
+)
+node(
+    "g_iac",
+    R(56),
+    "ops",
+    "cloudformation",
+    "Stacks or units",
+    "CloudFormation or TF",
+    "IAC_TOOL picks the tool: CloudFormation stacks of templates/stacks.json through scripts/cfn_deploy.py (change set guard: no Remove, no replacement except task definitions), or the Terragrunt units of environments/<env>. The owner guard allows only the tool that already owns the environment.",
+)
+node(
+    "g_fn",
+    R(196),
+    "ops",
+    "lambda-function",
+    "NAT scheduler",
+    "action on",
+    'fnc-useast2-oecalc-nat-scheduler-<env>: the pipeline invokes it with {"action":"on"} after phase 1, so the private subnets have egress for the image pulls and the migration.',
+)
+node("g_nat", A(120), "edge", "nat", "NAT gateway", "turned on", T_NAT)
+node(
+    "g_sec",
+    R(270),
+    "data",
+    "secrets-manager",
+    "Secrets Manager",
+    "master + app secret",
+    "The migrate task role may read the master secret (to change the schema) and the application secret (to set the password of the application user).",
+)
+node(
+    "g_mig",
+    NS(1),
+    "compute",
+    "ecs-task",
+    "migrate task",
+    "one-off, Fargate",
+    "Task definition ecst-useast2-oecalc-migrate-<env> (cluster stack), image migrate-<commit> from the history repository, jobs security group. Applies the SQL files of src/backend/migrations with the master credential, then sets the password of the application user. Log group /oecalc/<env>/ecs/migrate.",
+)
+node("g_db", D(372), "data", "rds", "PostgreSQL 17", "schema migrated", T_DB)
+node(
+    "g_svc",
+    NS(3),
+    "compute",
+    "ecs",
+    "5 services",
+    "new revisions",
+    "add, sub, mul, div and history: phase 2 registers task definitions with the new image tag and ECS replaces the running task, with the circuit breaker armed.",
+)
+node("g_alb", A(500), "edge", "alb", "Load balancer", "smoke test", T_ALB)
+node(
+    "g_ssm",
+    B(1, 0),
+    "ops",
+    "ssm-parameter-store",
+    "DNS params",
+    "SSM parameters",
+    "/oecalc/<env>/api-backends/ecs/dns-name and hosted-zone-id (edge stack): the load balancer that the weighted DNS record of the other repository points to.",
+)
+node(
+    "g_ecr",
+    B(5, 1),
+    "data",
+    "ecr",
+    "ECR",
+    "6 repositories",
+    "ecr-useast2-oecalc-<svc>-<env> for add, sub, mul, div, history and ingest (registry stack): immutable tags, scan on push, KMS, keep the last 5 images; emptied on delete in dev. The migration image lives in history as migrate-<commit>.",
+)
+edge("g_gh_role", "g_gh", "g_role", "control", "", fromSide="r", toSide="l")
+edge(
+    "g_role_iac",
+    "g_role",
+    "g_iac",
+    "control",
+    "phase 1, phase 2",
+    fromSide="t",
+    toSide="l",
+    fromAt=0.3,
+    via=[[235.6, 84]],
+    labelAt=0.6,
+)
+edge(
+    "g_role_fn",
+    "g_role",
+    "g_fn",
+    "control",
+    "invoke on",
+    fromSide="t",
+    toSide="l",
+    fromAt=0.7,
+    toAt=0.7,
+    via=[[296.4, 235.2]],
+    labelAt=0.75,
+)
+edge(
+    "g_fn_nat",
+    "g_fn",
+    "g_nat",
+    "control",
+    "create",
+    fromSide="l",
+    toSide="r",
+    fromAt=0.25,
+    toAt=0.5,
+    via=[[852, 210], [852, 148]],
+    labelAt=0.12,
+)
+edge(
+    "g_gh_ecr",
+    "g_gh",
+    "g_ecr",
+    "data",
+    "push 7 images",
+    fromSide="b",
+    toSide="l",
+    fromAt=0.3,
+    via=[[63.4, 764]],
+    labelAt=0.5,
+)
+edge(
+    "g_role_mig",
+    "g_role",
+    "g_mig",
+    "control",
+    "run-task",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.2,
+    via=[[560, 383.2], [560, 312]],
+    labelAt=0.75,
+)
+edge(
+    "g_mig_sec",
+    "g_mig",
+    "g_sec",
+    "call",
+    "read secrets",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.25,
+    toAt=0.5,
+    labelAt=0.6,
+)
+edge(
+    "g_mig_db",
+    "g_mig",
+    "g_db",
+    "call",
+    "migrations",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.75,
+    toAt=0.5,
+    via=[[923, 326], [923, 400]],
+    labelAt=0.5,
+)
+edge(
+    "g_role_svc",
+    "g_role",
+    "g_svc",
+    "control",
+    "new revision",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.6,
+    toAt=0.3,
+    via=[[600, 405.6], [600, 476.8]],
+    labelAt=0.8,
+)
+edge(
+    "g_svc_db",
+    "g_svc",
+    "g_db",
+    "call",
+    "",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.5,
+    toAt=0.8,
+    via=[[940, 488], [940, 416.8]],
+)
+edge(
+    "g_alb_ssm",
+    "g_alb",
+    "g_ssm",
+    "data",
+    "DNS name",
+    fromSide="b",
+    toSide="l",
+    via=[[464, 688]],
+    labelAt=0.4,
+)
+edge(
+    "g_gh_alb",
+    "g_gh",
+    "g_alb",
+    "call",
+    "smoke test",
+    fromSide="b",
+    toSide="l",
+    fromAt=0.7,
+    via=[[126.6, 528]],
+    labelAt=0.4,
+)
+edge("g_alb_svc", "g_alb", "g_svc", "call", "", fromSide="r", toSide="l", fromAt=0.143, toAt=0.857)
+scene(
+    "7. Release",
+    "A manual run of Deploy DEV (develop) or Deploy PROD (main), or a push when DEPLOY_ON_PUSH is 'true': CI, guards, two phases of infrastructure around the image build and the database migration, then a smoke test.",
+    [
+        step(
+            "CI first, then one deploy job",
+            "Deploy DEV or Deploy PROD runs CI, then the reusable deploy.yml in the GitHub environment of the same name: always on a manual run, on a push only when DEPLOY_ON_PUSH is 'true' (today a push runs CI only). prod waits for its reviewers if configured; runs of one environment queue.",
+            pulse=["g_gh"],
+        ),
+        step(
+            "Short-lived AWS access and guards",
+            "The job checks IAC_TOOL, the branch (develop for dev, main for prod) and the configuration, assumes the deploy role with OIDC and verifies the account. The owner guard stops if the other IaC tool owns the environment.",
+            flow=["g_gh_role"],
+        ),
+        step(
+            "Phase 1: foundation, data, cluster",
+            "security, network, scheduler, registry, storage, database, rotation and cluster, as Terragrunt units or as stacks whose change sets must pass the guard before they run.",
+            flow=["g_role_iac"],
+        ),
+        step(
+            "NAT on",
+            "The pipeline invokes the scheduler function with action on, so the private subnets can reach ECR and Secrets Manager whatever the time of day.",
+            flow=["g_role_fn", "g_fn_nat"],
+        ),
+        step(
+            "Seven images, one tag",
+            "Seven arm64 images are built from src/backend and pushed with the commit SHA as tag (the migration one as migrate-<sha> in the history repository). A tag that already exists is not pushed again.",
+            flow=["g_gh_ecr"],
+        ),
+        step(
+            "The database is migrated",
+            "A one-off Fargate task reads both secrets, applies the SQL migrations with the master credential and sets the application user password. Any exit code other than 0 stops the release before the services change.",
+            flow=["g_role_mig", "g_mig_sec", "~g_mig_sec", "g_mig_db"],
+        ),
+        step(
+            "Phase 2: edge and services",
+            "edge, services, ingestion and alarms (CloudFormation also deploys cache before services). The services get new task definition revisions and ECS replaces their tasks, with rollback armed.",
+            flow=["g_role_svc", "g_svc_db"],
+        ),
+        step(
+            "The load balancer is published",
+            "The edge stack writes the load balancer DNS name and hosted zone id to SSM; the other repository reads them for its weighted record.",
+            flow=["g_alb_ssm"],
+        ),
+        step(
+            "Smoke test",
+            "The runner calls the API host name straight at this load balancer (curl --connect-to): POST without a token must get 401 and the preflight 204 or 200 with the allowed origin, within 10 tries.",
+            flow=["g_gh_alb", "g_alb_svc", "~g_alb_svc", "~g_gh_alb"],
+        ),
+    ],
+)

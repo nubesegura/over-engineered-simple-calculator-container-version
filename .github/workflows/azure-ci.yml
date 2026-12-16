@@ -1,0 +1,35 @@
+name: Azure CI
+
+# Placeholder quality gate for the Azure port. Pull requests reach it through ci.yml and the deploy workflows
+# reach it through ci.yml too (workflow_call). It checks nothing yet: the Azure assets are not part of this
+# repository, only the folder with its README exists.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Every run gets its own group from the run id: it never waits for, never replaces and is never
+# cancelled by another run. On pull requests ci.yml calls this workflow, and a newer push to the
+# pull request cancels that whole run.
+concurrency:
+  group: azure-ci-run-${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  placeholder:
+    name: Azure placeholder
+    if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Azure folder present
+        run: |
+          if [ ! -f azure/README.md ]; then
+            echo "::error file=azure/README.md::The Azure placeholder folder is missing"
+            exit 1
+          fi
+          echo "Azure placeholder only: no Azure code to check yet."

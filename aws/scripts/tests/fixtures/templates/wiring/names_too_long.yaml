@@ -1,0 +1,10 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "alb-${StrippedRegion}-${Context}-ecs-api-gateway-${EnvironmentType}"
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-a-very-long-role-name-that-goes-over-sixty-four-characters-${EnvironmentType}"

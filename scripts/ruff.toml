@@ -1,0 +1,34 @@
+# Ruff configuration of the repository scripts (deployment helpers, diagram builders, tests).
+line-length = 100
+target-version = "py314"
+# drawio_lib.py is a vendored copy of the diagram library: kept byte-identical to it.
+extend-exclude = [".venv", "diagrams/drawio_lib.py"]
+# The deployment helpers also run outside Python 3.14: the deploy and destroy workflows call some of
+# them with the runner's system python3 before (or without) setup-python, Terragrunt runs
+# package_rotation.py with the system python, and the local scripts in .github/workflows-local
+# fall back to any python3 with boto3. They stay parseable on Python 3.12 (the system Python of
+# ubuntu-latest), so ruff never writes 3.14-only syntax there (such as `except A, B:`).
+per-file-target-version = { "cfn_deploy.py" = "py312", "iac_inventory.py" = "py312", "iac_owner_guard.py" = "py312", "package_rotation.py" = "py312", "post_destroy_check.py" = "py312" }
+
+[lint]
+select = ["E", "F", "W", "I", "N", "B", "S", "UP", "SIM"]
+
+[lint.per-file-ignores]
+# Deployment helpers, kept behaviour-identical in this round: their long lines are docstrings (the
+# first line is the argparse description), comments and messages printed to the job log; wrapping
+# them is left for a change that may touch their text. Every subprocess call passes a fixed argument
+# list (aws, sam, pip) without a shell, so S603 is a false positive.
+"cfn_deploy.py" = ["E501", "S603"]
+"iac_inventory.py" = ["E501", "S603"]
+"iac_owner_guard.py" = ["E501", "S603"]
+"package_rotation.py" = ["S603"]
+"post_destroy_check.py" = ["E501", "S603"]
+# Diagram builders: box labels, legend lines and page text are long literal text, kept on one line
+# per sentence so a change of wording shows as one line in a diff.
+"diagrams/**" = ["E501"]
+"tests/**" = [
+    "S101",  # pytest uses plain asserts
+    # test_diagrams.py runs each builder in a child interpreter (sys.executable) with a fixed
+    # argument list from its own table and no shell: S603 is a false positive there.
+    "S603",
+]
