@@ -143,6 +143,22 @@ def test_everything_else_is_refused(action: str, replacement: str | None) -> Non
     assert len(refused(cfn)) == 1
 
 
+def test_a_refused_replacement_names_its_causes() -> None:
+    cfn = GuardCfn()
+    entry = change("Modify", "Thing", "AWS::SQS::Queue", "True")
+    entry["ResourceChange"]["Details"] = [
+        {
+            "Target": {"Attribute": "Properties", "Name": "QueueName", "RequiresRecreation": "Always"},
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ParameterReference",
+            "CausingEntity": "SomeParameter",
+        }
+    ]
+    nested(cfn, {"DataStack": [entry]})
+    message = " ".join(refused(cfn))
+    assert "Properties/QueueName/recreate=Always/eval=Dynamic/ParameterReference/SomeParameter" in message
+
+
 def test_a_nested_stack_change_without_a_change_set_id_is_refused() -> None:
     cfn = GuardCfn()
     cfn.add("root-set", [change("Modify", "NetworkStack", STACK, "False")])

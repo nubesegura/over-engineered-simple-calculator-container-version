@@ -90,6 +90,28 @@ def _entry(change: dict[str, Any]) -> dict[str, Any] | None:
     return detail if change.get("Type") == "Resource" and isinstance(detail, dict) else None
 
 
+def _causes(detail: dict[str, Any]) -> str:
+    """Names only (property, evaluation, source, causing entity): why a change set marks a replacement."""
+    parts: list[str] = []
+    for item in detail.get("Details") or []:
+        target = item.get("Target") or {}
+        parts.append(
+            "/".join(
+                str(value)
+                for value in (
+                    target.get("Attribute"),
+                    target.get("Name"),
+                    f"recreate={target.get('RequiresRecreation')}",
+                    f"eval={item.get('Evaluation')}",
+                    item.get("ChangeSource"),
+                    item.get("CausingEntity"),
+                )
+                if value
+            )
+        )
+    return f" [causes: {'; '.join(parts)}]" if parts else ""
+
+
 def _allowed(rules: tuple[_Rule, ...], detail: dict[str, Any]) -> bool:
     return any(rule.matches(detail) for rule in rules)
 
@@ -117,7 +139,7 @@ def resource_violations(
         if action == "Modify":
             replaced = detail.get("Replacement") == "True" and _allowed(allowlist.replacements, detail)
             if detail.get("Replacement") != "False" and not replaced:
-                violations.append(f"Modify with Replacement={detail.get('Replacement')}: {label}")
+                violations.append(f"Modify with Replacement={detail.get('Replacement')}: {label}{_causes(detail)}")
             continue
         violations.append(f"{action} is not allowed: {label}")
     return violations
