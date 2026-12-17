@@ -114,7 +114,7 @@ def test_the_seven_images_are_pushed_after_the_nat_and_before_the_migration(worl
         "push:ecr-fake-div",
         "push:ecr-fake-history",
         "push:ecr-fake-ingest",
-        "push:ecr-fake-history",
+        "push:ecr-fake-migrate",
     ]
     assert world.events.index("nat_on") < world.events.index(pushes[0])
     assert world.events.index("push:ecr-fake-ingest") < world.events.index("migration:run")

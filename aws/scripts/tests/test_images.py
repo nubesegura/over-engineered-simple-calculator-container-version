@@ -26,6 +26,7 @@ REPOSITORIES = {
     "div": "ecr-fake-div",
     "history": "ecr-fake-history",
     "ingest": "ecr-fake-ingest",
+    "migrate": "ecr-fake-migrate",
 }
 
 
@@ -176,7 +177,7 @@ def test_the_login_pipes_the_password_through_stdin_and_never_through_arguments(
     assert pushed == ["add", "sub", "mul", "div", "history", "ingest", "migrate"]
 
 
-def test_each_image_is_tagged_then_pushed_and_the_migration_goes_to_the_history_repository(
+def test_each_image_is_tagged_then_pushed_and_the_migration_goes_to_the_migration_repository(
     aws_tree: Path, ecr: object
 ) -> None:
     runner = login_runner()
@@ -185,13 +186,13 @@ def test_each_image_is_tagged_then_pushed_and_the_migration_goes_to_the_history_
     assert [c[1] for c in docker] == ["tag", "push"] * 7
     remotes = [c[-1] for c in docker if c[1] == "push"]
     assert remotes[0].endswith(f"/ecr-fake-add:{SHA}")
-    assert remotes[6].endswith(f"/ecr-fake-history:{images.migration_tag(aws_tree)}")
+    assert remotes[6].endswith(f"/ecr-fake-migrate:{images.migration_tag(aws_tree)}")
     assert remotes[4].endswith(f"/ecr-fake-history:{SHA}")
 
 
 def test_an_existing_tag_is_not_pushed_again(aws_tree: Path, ecr: object) -> None:
     put_tag(ecr, "ecr-fake-add", SHA)
-    put_tag(ecr, "ecr-fake-history", images.migration_tag(aws_tree))
+    put_tag(ecr, "ecr-fake-migrate", images.migration_tag(aws_tree))
     runner = login_runner()
     out = Output()
     pushed = push(aws_tree, runner, out)
@@ -204,7 +205,7 @@ def test_an_existing_tag_is_not_pushed_again(aws_tree: Path, ecr: object) -> Non
 def test_a_rerun_with_every_tag_present_pushes_nothing(aws_tree: Path, ecr: object) -> None:
     for name in ("add", "sub", "mul", "div", "history", "ingest"):
         put_tag(ecr, REPOSITORIES[name], SHA)
-    put_tag(ecr, "ecr-fake-history", images.migration_tag(aws_tree))
+    put_tag(ecr, "ecr-fake-migrate", images.migration_tag(aws_tree))
     runner = login_runner()
     assert push(aws_tree, runner) == []
     assert len(runner.commands) == 2

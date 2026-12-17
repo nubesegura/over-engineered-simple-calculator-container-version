@@ -6,7 +6,7 @@
 `build` needs no AWS credential: it builds seven linux/arm64 images from `aws/src/backend` (build argument
 `SERVICE`) into the local Docker store, tagged `oecalc-ecs-<service>:<tag>`. The six service images carry the
 commit SHA (`IMAGE_TAG`). The migration image (`SERVICE=migrate`) is tagged `migrate-<content hash>` (hash of the
-migration files, the runner and the Dockerfile) and goes to the history repository, so an application-only change
+migration files, the runner and the Dockerfile) and goes to the migration repository, so an application-only change
 leaves the foundation change set empty (requirement 7.5).
 
 `push` is called by `cfn_deploy` once the foundation outputs are known and masked: it logs in to ECR with
@@ -72,7 +72,7 @@ IMAGES = (
     Image("div", "calc-div", "RepositoryUriDiv"),
     Image("history", "history", "RepositoryUriHistory"),
     Image("ingest", "ingest", "RepositoryUriIngest"),
-    Image("migrate", "migrate", "RepositoryUriHistory", migration=True),
+    Image("migrate", "migrate", "RepositoryUriMigrate", migration=True),
 )
 
 

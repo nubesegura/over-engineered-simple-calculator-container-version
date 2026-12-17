@@ -24,7 +24,7 @@
         "AlbSecurityGroupId", "SvcSecurityGroupId", "JobSecurityGroupId",
         "KmsKeyArn", "AlertTopicArn", "DeadLetterQueueArn",
         "ClusterArn",
-        "RepositoryUriAdd", "RepositoryUriSub", "RepositoryUriMul", "RepositoryUriDiv", "RepositoryUriHistory", "RepositoryUriIngest",
+        "RepositoryUriAdd", "RepositoryUriSub", "RepositoryUriMul", "RepositoryUriDiv", "RepositoryUriHistory", "RepositoryUriIngest", "RepositoryUriMigrate",
         "DbEndpointAddress", "DbPort", "DbName", "DbInstanceIdentifier", "AppSecretArn",
         "RedisEndpointAddress", "RedisPort",
         "IngestBucketName", "IngestBucketArn",

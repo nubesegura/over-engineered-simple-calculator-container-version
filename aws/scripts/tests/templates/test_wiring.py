@@ -20,7 +20,9 @@ Template = dict[str, Any]
 Loader = Callable[[str | Path], Template]
 
 # Foundation outputs that only the deploy script reads: the app root does not declare them.
-DEPLOY_SCRIPT_ONLY = frozenset({"MigrateTaskDefinitionArn", "NatSchedulerFunctionName", "DefaultSecurityGroupId"})
+DEPLOY_SCRIPT_ONLY = frozenset(
+    {"MigrateTaskDefinitionArn", "NatSchedulerFunctionName", "DefaultSecurityGroupId", "RepositoryUriMigrate"}
+)
 
 # Type of the app root parameter fed by each foundation output (docs/architecture.md, values between the roots).
 EXPECTED_TYPES = {
@@ -268,9 +270,9 @@ def test_app_parameters_match_the_foundation_outputs(
 ) -> None:
     assert check_app_parameters(app_root, stacks, parameter_files) == []
     outputs = set(stacks["roots"]["foundation"]["outputs"])
-    # The registry list is the real output list of the foundation root (28 outputs, all String).
+    # The registry list is the real output list of the foundation root (29 outputs, all String).
     assert outputs == set(foundation_root["Outputs"])
-    assert len(outputs) == 28
+    assert len(outputs) == 29
     assert len(outputs - DEPLOY_SCRIPT_ONLY) == 25
 
 

@@ -456,6 +456,10 @@ Outputs:
     Description: URI of the ingest repository
     Value: !GetAtt RegistryStack.Outputs.RepositoryUriIngest
 
+  RepositoryUriMigrate:
+    Description: URI of the migration repository
+    Value: !GetAtt RegistryStack.Outputs.RepositoryUriMigrate
+
   DbEndpointAddress:
     Description: DNS name of the database instance
     Value: !GetAtt DatabaseStack.Outputs.EndpointAddress
