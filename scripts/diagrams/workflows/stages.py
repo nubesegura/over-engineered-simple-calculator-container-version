@@ -1,7 +1,8 @@
 # ruff: noqa: E501 - page text: each sentence stays on one line so a change shows as one line in a diff
 """Workflow files and stages of the pipeline page: one stage is one job of .github/workflows (or a part of a long job).
 
-Each task names the YAML steps it covers; build.py checks them against the real workflow files.
+Each task names the YAML steps it covers; build.py checks them against the real workflow files. Steps of the local
+composite actions (.github/actions/front-checks, setup-iac) are described inside the task of the step that uses them.
 """
 
 from typing import Any
@@ -24,40 +25,96 @@ def stage(
     return dict(file=file, job=job, name=name, meta=meta, summary=summary, tasks=tasks)
 
 
-CI = "concurrency ci-<workflow>-<ref>, a newer run cancels the older"
-TF = "IAC_TOOL is terraform (or unset)"
-CF = "IAC_TOOL is cloudformation"
-HAS = "the folder has tests (hashFiles)"
-DM = "ubuntu-latest, 90 min, environment dev|prod, concurrency deploy-<env> (never cancelled; shared with Destroy DEV); runs only on a manual run or when DEPLOY_ON_PUSH is 'true'"
-XM = "ubuntu-latest, 120 min, environment dev, concurrency deploy-dev (shared with Deploy DEV)"
-OTF = "owner is terraform"
-OCF = "owner is cloudformation"
-DST = "mode is destroy and owner is not none"
+GATE = "runs unless the repository variable RUN_CI_ON_GITHUB is 'false' (a manual deploy ignores the switch)"
+PY = ["Checkout Repository", "Setup Python"]
+DM = "ubuntu-latest, 60 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write"
+XM = "ubuntu-latest, 120 min, GitHub environment dev, concurrency iac-dev (shared with Deploy DEV), id-token: write"
+SS = "ubuntu-latest; concurrency security-scan-<ref>, a newer pull request run cancels the older"
+DEPLOY = "Deploy"
+FC = "Front checks"
 
 stages = {
     # ------------------------------------------------------------------ ci.yml
-    "ci_core": stage(
+    "ci_gov": stage(
         "ci.yml",
-        "python-core",
-        "Python core",
-        "ubuntu-latest, 15 min, PostgreSQL 17 service; " + CI,
-        "Checks the backend package (src/backend/calculator_core) and the service entry points against a real throwaway PostgreSQL. No AWS access.",
+        "governance",
+        "Governance and DLP",
+        "ubuntu-latest, 15 min; " + GATE,
+        "Repository hygiene: no sensitive files tracked, no tracked file that .gitignore would ignore, the architecture document present.",
+        [
+            task("Check out", "Gets the code.", "Checkout Repository"),
+            task(
+                "No sensitive files",
+                "Fails when git ls-files lists a .env, secrets.yml, .pem or .key file.",
+                "Verify No Sensitive Files Staged",
+            ),
+            task(
+                "No ignored file tracked",
+                "Fails when a tracked file matches a .gitignore rule (it was added by force).",
+                "Verify No Ignored Files Are Tracked",
+            ),
+            task(
+                "Architecture doc present",
+                "Fails when docs/architecture.md is missing.",
+                "Verify Architecture Documentation",
+            ),
+        ],
+    ),
+    "ci_lint": stage(
+        "ci.yml",
+        "actionlint",
+        "Workflows (actionlint)",
+        "ubuntu-latest, 15 min; " + GATE,
+        "Lints every workflow file; actionlint runs shellcheck on every run: block.",
+        [
+            task("Check out", "Gets the code.", "Checkout Repository"),
+            task(
+                "Install and run actionlint",
+                "scripts/ci/install_actionlint.sh downloads the pinned release, checks its SHA-256, then actionlint checks every workflow.",
+                "actionlint",
+            ),
+        ],
+    ),
+    "ci_docs": stage(
+        "ci.yml",
+        "docs",
+        "Docs (diagram builders)",
+        "ubuntu-latest, 15 min; " + GATE,
+        "Lints scripts/ and checks that every committed diagram is what its builder produces from the current templates and workflows.",
         [
             task(
-                "Check out, set up Python",
-                "Gets the code and Python 3.14 with the pip cache.",
-                ["Checkout Repository", "Setup Python"],
+                "Check out, set up Python", "Gets the code and Python 3.14 with the pip cache.", PY
+            ),
+            task(
+                "Install dependencies",
+                "pytest, ruff and PyYAML from scripts/requirements-dev.txt.",
+                "Install Dependencies",
+            ),
+            task("Run ruff", "Lint and format check of scripts/.", "Ruff (lint and format)"),
+            task(
+                "Builders --check",
+                "pytest scripts/tests runs every diagram builder with --check: a stale page or drawio file fails.",
+                "Pytest (diagram builders --check)",
+            ),
+        ],
+    ),
+    # ------------------------------------------------------------------ aws-ci.yml
+    "a_back": stage(
+        "aws-ci.yml",
+        "python-backend",
+        "AWS Python backend",
+        "ubuntu-latest, 15 min, PostgreSQL 17 service; " + GATE,
+        "Checks the backend package (aws/src/backend/calculator_core) and the service entry points against a throwaway PostgreSQL. No AWS access.",
+        [
+            task(
+                "Check out, set up Python", "Gets the code and Python 3.14 with the pip cache.", PY
             ),
             task(
                 "Install dependencies",
                 "Installs requirements-dev.txt and the package in editable mode.",
                 "Install Dependencies",
             ),
-            task(
-                "Run ruff",
-                "Lint and format check of the whole src/backend folder.",
-                "Ruff (lint and format)",
-            ),
+            task("Run ruff", "Lint and format check of aws/src/backend.", "Ruff (lint and format)"),
             task(
                 "Run mypy strict",
                 "Strict types on the package, then on each services/*/main.py one by one.",
@@ -75,352 +132,508 @@ stages = {
             ),
         ],
     ),
-    "ci_lambdas": stage(
-        "ci.yml",
+    "a_lam": stage(
+        "aws-ci.yml",
         "python-lambdas",
-        "Python function",
-        "ubuntu-latest, 10 min, matrix folder: scheduler, rotation (fail-fast off); " + CI,
-        "One run per function folder (src/scheduler, src/rotation). Every step after the checkout runs only when the folder has tests.",
+        "AWS Python function",
+        "ubuntu-latest, 10 min, matrix folder: scheduler, rotation (fail-fast off); " + GATE,
+        "One run per function folder (aws/src/scheduler, aws/src/rotation).",
         [
-            task("Check out", "Gets the code.", "Checkout Repository"),
             task(
-                "Set up Python",
-                "Python 3.14 with the pip cache of the folder.",
-                "Setup Python",
-                HAS,
+                "Check out, set up Python",
+                "Gets the code and Python 3.14 with the pip cache of the folder.",
+                PY,
             ),
             task(
                 "Install dependencies",
                 "Installs the requirements-dev.txt of the folder.",
                 "Install Dependencies",
-                HAS,
             ),
-            task("Run ruff", "Lint and format check of the folder.", "Ruff (lint and format)", HAS),
-            task("Run mypy strict", "Strict type check of the function.", "Mypy (strict)", HAS),
+            task("Run ruff", "Lint and format check of the folder.", "Ruff (lint and format)"),
+            task("Run mypy strict", "Strict type check of the function.", "Mypy (strict)"),
             task(
-                "Run tests",
-                "pytest; coverage under 85 percent fails.",
-                "Pytest (coverage >= 85%)",
-                HAS,
+                "Run tests", "pytest; coverage under 85 percent fails.", "Pytest (coverage >= 85%)"
             ),
         ],
     ),
-    "ci_cfn": stage(
-        "ci.yml",
-        "iac-cloudformation",
-        "IaC CloudFormation",
-        "ubuntu-latest, 15 min; " + CI,
-        "Checks the CloudFormation and SAM templates, the parameter files and the deployment scripts, whatever IAC_TOOL is. No AWS access.",
+    "a_iac": stage(
+        "aws-ci.yml",
+        "iac",
+        "AWS Terraform reference",
+        "ubuntu-latest, 20 min; " + GATE,
+        "Offline checks of the Terraform and Terragrunt reference in aws/terraform. It is never deployed: CloudFormation is the deployment path.",
         [
+            task("Check out", "Gets the code.", "Checkout Repository"),
             task(
-                "Check out, set up Python",
-                "Gets the code and Python 3.14.",
-                ["Checkout Repository", "Setup Python"],
+                "Set up IaC tooling",
+                "Composite action setup-iac: pinned Terraform, then Terragrunt and TFLint downloaded and checked against SHA-256 values pinned in the action.",
+                "Setup IaC Tooling",
             ),
             task(
-                "Install cfn-lint, SAM CLI",
-                "Installs the pinned cfn-lint 1.48.1 and SAM CLI 1.158.0.",
-                "Install cfn-lint and SAM CLI (pinned)",
+                "Terraform format", "terraform fmt -check over aws/terraform.", "Terraform Format"
+            ),
+            task(
+                "Terragrunt HCL format",
+                "terragrunt hcl fmt --check in environments/.",
+                "Terragrunt HCL Format",
+            ),
+            task(
+                "Mandatory tags",
+                "root.hcl must declare the five mandatory tags and repo-name must equal the repository name.",
+                "Validate mandatory tags in root.hcl",
+            ),
+            task(
+                "S3 remote state", "root.hcl must keep the S3 backend.", "Validate S3 remote state"
+            ),
+            task(
+                "Validate every module",
+                "terraform init -backend=false and validate on a clean copy of each module.",
+                "Terraform Validate (every module)",
+            ),
+            task(
+                "Run TFLint",
+                "tflint --recursive over aws/terraform/modules.",
+                "TFLint (every module)",
+            ),
+        ],
+    ),
+    "a_cfn": stage(
+        "aws-ci.yml",
+        "cloudformation",
+        "AWS CloudFormation",
+        "ubuntu-latest, 20 min; " + GATE,
+        "Checks the two root templates and every nested template, offline. No AWS access.",
+        [
+            task("Check out, set up Python", "Gets the code and Python 3.14.", PY),
+            task(
+                "Install pinned tools",
+                "Two virtual environments from hash-locked files: cfn-lint with the SAM CLI, and Checkov.",
+                "Install Pinned Tools",
             ),
             task(
                 "Run cfn-lint",
-                "Checks every templates/*.yaml against the us-east-2 resource rules.",
-                "cfn-lint (every template)",
+                "cfn-lint for us-east-2 on root-*.yaml and nested/*.yaml.",
+                "cfn-lint",
             ),
             task(
                 "Run sam validate",
-                "sam validate --lint on every SAM template listed in templates/stacks.json (scheduler, rotation).",
-                "SAM validate (lint)",
+                "sam validate --lint on every root and nested template (dummy credentials).",
+                "SAM Validate (lint)",
             ),
             task(
-                "Compare parameter files",
-                "parameters/dev.json and prod.json must have the same Parameters keys and the same Tags keys.",
-                "Parameter files have the same keys",
+                "Run Checkov (report only)",
+                "Built-in Checkov checks with --soft-fail: informational; only the custom rules scan gates.",
+                "Checkov",
             ),
             task(
-                "Lint and test the scripts",
-                "Installs scripts/requirements-dev.txt, runs ruff on scripts/ and pytest in scripts/tests: change set guard, parameters, owner guard and every diagram builder with --check.",
-                "Owner guard and change set guard tests",
+                "Parameter file tags",
+                "Every parameter file must tag repo-name with the repository name.",
+                "Parameter files tag repo-name with the repository name",
             ),
         ],
     ),
-    "ci_tf": stage(
-        "ci.yml",
-        "iac",
-        "IaC Terraform",
-        "ubuntu-latest, 20 min; " + CI,
-        "Checks the Terraform modules and the Terragrunt units. No AWS access: init runs without a backend. Checkov is commented out.",
+    "a_ids": stage(
+        "aws-ci.yml",
+        "identifiers",
+        "No identifiers",
+        "ubuntu-latest, 5 min; " + GATE,
+        "Account ids and ARN values stay out of versioned files.",
         [
             task("Check out", "Gets the code.", "Checkout Repository"),
-            task("Set up Terraform", "Terraform 1.16.2 without the wrapper.", "Setup Terraform"),
             task(
-                "Install Terragrunt, tflint",
-                "Terragrunt 1.1.5 and tflint 0.64.0, both checked by SHA-256.",
-                ["Install Terragrunt (checksum verified)", "Install tflint (pinned checksum)"],
-            ),
-            task(
-                "Check formatting",
-                "terraform fmt -check on the whole tree, then terragrunt hcl fmt --check on environments/.",
-                ["Terraform Format", "Terragrunt HCL Format"],
-            ),
-            task(
-                "Validate each module",
-                "init -backend=false and validate in every modules/* folder.",
-                "Terraform Init and Validate (each module)",
-            ),
-            task("Run tflint", "tflint on every module.", "Tflint"),
-        ],
-    ),
-    # ------------------------------------------------------------------ deploy.yml (one job, four parts)
-    "d_guard": stage(
-        "deploy.yml",
-        "deploy",
-        "Checks and guards",
-        DM,
-        "Everything that must hold before a change: the IaC switch, the branch, the configuration, the AWS account and the owner of the environment.",
-        [
-            task("Check out", "Gets the code of the commit being deployed.", "Checkout Repository"),
-            task(
-                "Validate IAC_TOOL",
-                "Accepts only terraform or cloudformation; unset means terraform.",
-                "Validate IAC_TOOL",
-            ),
-            task(
-                "Validate the branch",
-                "dev only from develop, prod only from main; any other pair stops before AWS.",
-                "Validate branch for the environment",
-            ),
-            task(
-                "Validate configuration",
-                "Secrets ROLE_ARN, AWS_ACCOUNT_ID, SUPPORT_EMAIL; variables AWS_REGION and the Cognito ids (WAF_ACL_ARN in prod); env.hcl region; every Terragrunt unit file.",
-                "Validate environment configuration",
-            ),
-            task(
-                "Assume the OIDC role",
-                "Short-lived credentials of the ROLE_ARN role; no stored keys.",
-                "Configure AWS Credentials",
-            ),
-            task(
-                "Verify the AWS account",
-                "The caller account must equal AWS_ACCOUNT_ID; the number is masked in the log.",
-                "Verify target AWS account",
-            ),
-            task(
-                "Owner guard",
-                "iac_owner_guard.py check: free or owned by IAC_TOOL passes; the other tool exits 2, both 3, unreadable 4.",
-                "Owner guard (one IaC tool per environment)",
-            ),
-            task(
-                "Install Terraform tools",
-                "Terraform 1.16.2 and Terragrunt 1.1.5 (SHA-256 checked).",
-                ["Setup Terraform", "Install Terragrunt (checksum verified)"],
-                TF,
-            ),
-            task(
-                "Install SAM CLI",
-                "Python 3.14 and the pinned SAM CLI for sam build and package.",
-                ["Setup Python (CloudFormation path)", "Install SAM CLI (CloudFormation path)"],
-                CF,
+                "Scan for identifiers",
+                "scripts/ci/no_identifiers.sh: no account id, certificate ARN, Cognito id, role ARN or bucket name as a literal; it runs its own negative test.",
+                "No identifiers",
             ),
         ],
     ),
-    "d_phase1": stage(
-        "deploy.yml",
-        "deploy",
-        "Phase 1 and NAT on",
-        DM,
-        "Foundation, data and cluster: security, network, scheduler, registry, storage, database, rotation, cluster. Then the NAT gateway is turned on.",
+    "a_scr": stage(
+        "aws-ci.yml",
+        "scripts",
+        "AWS deploy scripts",
+        "ubuntu-latest, 15 min; " + GATE,
+        "The deploy, destroy and check scripts of aws/scripts and the template tests, with fakes instead of AWS.",
         [
             task(
-                "Set the image tag",
-                "IMAGE_TAG is the commit SHA for every image and task definition.",
-                "Set image tag",
+                "Check out, set up Python", "Gets the code and Python 3.14 with the pip cache.", PY
             ),
             task(
-                "Phase 1 with Terragrunt",
-                "terragrunt run --all apply on the eight units, ordered by their dependencies.",
-                "Phase 1 apply (foundation, data and cluster)",
-                TF,
+                "Install dependencies",
+                "Installs aws/scripts/requirements-dev.txt.",
+                "Install Dependencies",
             ),
+            task("Run ruff", "Lint and format check of aws/scripts.", "Ruff (lint and format)"),
+            task("Run mypy strict", "Strict types of every script.", "Mypy (strict)"),
             task(
-                "Phase 1 stacks",
-                "cfn_deploy.py deploy --phase 1: per stack a change set, the change set guard, execute and wait; prod stacks get termination protection.",
-                "Phase 1 deploy (CloudFormation)",
-                CF,
-            ),
-            task(
-                "NAT on (Terraform)",
-                "Invokes the scheduler function with action on and fails on a function error.",
-                "Ensure egress (NAT on)",
-                TF,
-            ),
-            task(
-                "NAT on (CloudFormation)",
-                "Same invocation; the function name comes from the scheduler stack output.",
-                "Ensure egress (NAT on, CloudFormation)",
-                CF,
+                "Run tests",
+                "Script and template tests (workflow rules, masking, guard, deploy and destroy with fakes); coverage under 85 percent fails.",
+                "Pytest (scripts and template tests, coverage >= 85%)",
             ),
         ],
     ),
-    "d_image": stage(
+    # ------------------------------------------------------------------ azure-ci.yml
+    "z_ph": stage(
+        "azure-ci.yml",
+        "placeholder",
+        "Azure placeholder",
+        "ubuntu-latest, 5 min; " + GATE,
+        "Placeholder gate of the Azure port: it only checks that azure/README.md exists.",
+        [
+            task("Check out", "Gets the code.", "Checkout Repository"),
+            task(
+                "Azure folder present",
+                "Fails when azure/README.md is missing.",
+                "Azure folder present",
+            ),
+        ],
+    ),
+    # ------------------------------------------------------------------ deploy.yml
+    "d_prep": stage(
         "deploy.yml",
         "deploy",
-        "Images and migration",
+        "Deploy: checks, builds",
         DM,
-        "Seven arm64 images from src/backend pushed to ECR, then the one-off Fargate task that migrates the database.",
+        "Everything before AWS credentials exist: selector, branch and mode checks, tools, and the offline builds of the templates and the seven images.",
         [
             task(
-                "Set up QEMU and Buildx",
-                "arm64 emulation and the buildx builder.",
+                "Reject other IaC selector",
+                "First step: IAC_TOOL must be unset or cloudformation, otherwise the job fails before the checkout.",
+                "Reject an unsupported IaC selector",
+            ),
+            task("Check out", "Gets the code of the run.", "Checkout Repository"),
+            task(
+                "Branch and mode",
+                "dev only from develop, prod only from main; mode deploy, or review-only and evidence for dev only.",
+                "Validate the branch and the mode",
+            ),
+            task(
+                "Python and script deps",
+                "Python 3.14 and a virtual environment with the hash-locked runtime pins (boto3, PyYAML).",
+                ["Setup Python", "Install script dependencies"],
+            ),
+            task(
+                "SAM CLI",
+                "SAM CLI in its own hash-locked virtual environment; only sam goes on PATH.",
+                "Setup SAM CLI",
+            ),
+            task(
+                "QEMU and Buildx",
+                "arm64 emulation and Docker Buildx for the image builds.",
                 ["Set up QEMU", "Set up Docker Buildx"],
             ),
             task(
-                "Build, push (Terraform)",
-                "Repository URLs from the registry unit; a tag that already exists is not pushed again.",
-                "Build and push images",
-                TF,
+                "Build templates (sam build)",
+                "aws/scripts/cfn_build.py: checks the stack registry against the files, then sam build of the foundation and the app root.",
+                "Build functions and templates",
             ),
             task(
-                "Build, push (CloudFormation)",
-                "Same build; repository URLs from the registry stack outputs.",
-                "Build and push images (CloudFormation)",
-                CF,
-            ),
-            task(
-                "Migration task (Terraform)",
-                "run-task of the migrate family, wait until stopped; exit code not 0 fails (20 min).",
-                "Run the migration task",
-                TF,
-            ),
-            task(
-                "Migration (CloudFormation)",
-                "Same task run; cluster, subnets and job security group from the stack outputs.",
-                "Run the migration task (CloudFormation)",
-                CF,
+                "Build seven images",
+                "aws/scripts/images.py build: six service images tagged with the commit SHA and the migration image tagged migrate-<content hash>, linux/arm64, local only.",
+                "Build images",
             ),
         ],
     ),
-    "d_phase2": stage(
+    "d_front": stage(
         "deploy.yml",
         "deploy",
-        "Phase 2 and smoke test",
+        "Deploy: front checks",
         DM,
-        "Edge, services, ingestion and alarms (CloudFormation also deploys the cache stack), then a smoke test straight to the load balancer.",
+        "Composite action front-checks: branch, configuration names, OIDC credentials, account check and the read-only checks of aws/scripts/front_checks.py.",
         [
             task(
-                "Phase 2 with Terragrunt",
-                "terragrunt run --all apply on edge, services, ingestion and alarms. There is no cache unit.",
-                "Phase 2 apply (edge, services, ingestion, alarms)",
-                TF,
+                "Branch for the environment",
+                "develop for dev, main for prod, again inside the action.",
+                FC,
             ),
             task(
-                "Phase 2 stacks",
-                "cfn_deploy.py deploy --phase 2: edge, cache, services, ingestion, alarms, with the change set guard.",
-                "Phase 2 deploy (CloudFormation)",
-                CF,
+                "Configuration present",
+                "AWS_REGION is us-east-2; secrets ROLE_ARN, AWS_ACCOUNT_ID and SUPPORT_EMAIL are set. Only names are printed.",
+                FC,
+            ),
+            task(
+                "Assume role with OIDC",
+                "configure-aws-credentials assumes ROLE_ARN for one hour.",
+                FC,
+            ),
+            task(
+                "Verify the account",
+                "The caller account must equal the secret AWS_ACCOUNT_ID (masked).",
+                FC,
+            ),
+            task(
+                "Read-only front checks",
+                "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
+                FC,
+            ),
+        ],
+    ),
+    "d_run": stage(
+        "deploy.yml",
+        "deploy",
+        "Deploy: roots, smoke test",
+        DM,
+        "aws/scripts/cfn_deploy.py deploy, then the smoke test and, in dev, the rehearsal of the prod nested stack policies. Nothing prints an identifier.",
+        [
+            task(
+                "Foundation change set",
+                "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped.",
+                DEPLOY,
+            ),
+            task(
+                "Lock default security group",
+                "Removes every rule of the VPC default security group and tags it (CloudFormation cannot manage it).",
+                DEPLOY,
+            ),
+            task(
+                "NAT on",
+                "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway.",
+                DEPLOY,
+            ),
+            task(
+                "Push images",
+                "Logs in to ECR with --password-stdin and pushes every image whose tag is not there yet (immutable repositories).",
+                DEPLOY,
+            ),
+            task(
+                "Run the migration",
+                "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy.",
+                DEPLOY,
+            ),
+            task(
+                "App change set",
+                "App root change set with the masked foundation outputs as typed parameters, guard, execute.",
+                DEPLOY,
+            ),
+            task(
+                "prod: protect the stacks",
+                "Termination protection and the stack policies of both roots and of the listed nested stacks, each read back.",
+                DEPLOY,
             ),
             task(
                 "Smoke test",
-                "POST without a token must give 401 and the preflight 204 or 200 with the allowed origin; 10 tries, 15 s apart.",
-                "Smoke test (through the load balancer)",
+                "aws/scripts/smoke_test.py through the load balancer: POST without a token must get 401, the preflight 200 or 204 with the allowed origin, up to 10 tries.",
+                "Smoke test",
+                "mode is deploy",
+            ),
+            task(
+                "dev: rehearse policies",
+                "cfn_deploy.py check-nested-policy: sets the prod policies on the dev nested stacks, reads them back and restores allow-all.",
+                "Rehearse nested stack policies (cfn_deploy.py check-nested-policy --env dev)",
+                "environment is dev and mode is deploy",
             ),
         ],
     ),
-    # ------------------------------------------------------------------ destroy-dev.yml (one job, two parts)
+    # ------------------------------------------------------------------ destroy-dev.yml
     "x_req": stage(
         "destroy-dev.yml",
         "destroy",
-        "Request and owner",
+        "Destroy: request checks",
         XM,
-        "Checks the request, reaches the dev account and finds which IaC tool owns dev. IAC_TOOL is only printed, it never decides.",
+        "The request is checked before any AWS call, then the same front checks as a deploy (without the bucket check).",
         [
-            task("Check out", "Gets the code of develop.", "Checkout Repository"),
+            task(
+                "Reject other IaC selector",
+                "IAC_TOOL must be unset or cloudformation.",
+                "Reject an unsupported IaC selector",
+            ),
+            task("Check out", "Gets the code.", "Checkout Repository"),
             task(
                 "Validate the request",
-                "Only from develop; mode destroy needs the repository name typed in confirm.",
+                "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm.",
                 "Validate the request",
             ),
             task(
-                "Validate configuration",
-                "AWS_REGION, ROLE_ARN and AWS_ACCOUNT_ID set; region equal to env.hcl.",
-                "Validate environment configuration",
+                "Python and script deps",
+                "Python 3.14 and the hash-locked runtime pins.",
+                ["Setup Python", "Install script dependencies"],
             ),
             task(
-                "Assume the OIDC role",
-                "Short-lived credentials of the dev role.",
-                "Configure AWS Credentials",
-            ),
-            task(
-                "Verify the AWS account",
-                "The caller account must equal AWS_ACCOUNT_ID.",
-                "Verify target AWS account",
-            ),
-            task(
-                "Detect the owner",
-                "iac_owner_guard.py detect writes owner=terraform, cloudformation, none or both; both or unreadable fails.",
-                "Detect the deployed owner",
-            ),
-            task(
-                "Owner and IAC_TOOL",
-                "Prints both; a notice when they differ, a warning when IAC_TOOL is not valid.",
-                "Owner and IAC_TOOL",
-            ),
-            task(
-                "Nothing is deployed",
-                "owner none: a line in the summary; every later step is skipped.",
-                "Nothing is deployed",
-                "owner is none",
+                "Front checks",
+                "Composite action: branch, configuration names, OIDC for one hour, account check and the read-only checks of front_checks.py.",
+                FC,
             ),
         ],
     ),
     "x_run": stage(
         "destroy-dev.yml",
         "destroy",
-        "Plan, destroy, verify",
+        "Destroy: plan or destroy",
         XM,
-        "Plans (default) or destroys dev with the tool that owns it, then checks that nothing of this repository is left.",
+        "aws/scripts/cfn_destroy.py --env dev --mode plan|destroy, then the read-only leftover check after a destroy.",
         [
             task(
-                "Install Terraform tools",
-                "Terraform 1.16.2 and Terragrunt 1.1.5 (SHA-256 checked).",
-                ["Setup Terraform", "Install Terragrunt (checksum verified)"],
-                OTF,
+                "Check the shared weight",
+                "Read-only: refuses while the shared weighted record gives the ecs backend a weight above 0 in dev; no record is fine.",
+                "Plan or destroy",
             ),
             task(
-                "Plan the destruction",
-                "terragrunt run --all plan -destroy on every unit of environments/dev.",
-                "Plan the destruction",
-                OTF,
+                "Plan: print and stop",
+                "Mode plan lists what destroy would do and touches nothing.",
+                "Plan or destroy",
+                "mode is plan",
             ),
             task(
-                "Summary of the plan",
-                "Plan lines per unit and up to 150 resources to the job summary.",
-                "Summary of what would be destroyed",
-                OTF,
+                "NAT off",
+                "Invokes the scheduler function with action off; waits until the gateway is deleted and its Elastic IP released.",
+                "Plan or destroy",
+                "mode is destroy",
             ),
             task(
-                "Terragrunt destroy",
-                "run --all destroy -auto-approve, units in reverse dependency order.",
-                "Destroy",
-                "mode is destroy and " + OTF,
+                "Empty the bucket",
+                "Deletes every object version and delete marker of the ingestion bucket.",
+                "Plan or destroy",
+                "mode is destroy",
             ),
             task(
-                "CloudFormation plan or destroy",
-                "cfn_deploy.py destroy: lists the stacks in reverse order; in mode destroy NAT off, empty the buckets, delete each stack and wait.",
-                "Plan or destroy (CloudFormation)",
-                OCF,
+                "Delete the app root",
+                "Deletes the app root stack and waits.",
+                "Plan or destroy",
+                "mode is destroy",
             ),
             task(
-                "Closing notice",
-                "Next step for the owner: shared-resources drops the weighted record; set API_WEIGHT_ECS to 0.",
-                "Closing notice for the owner",
-                DST,
+                "Delete the foundation root",
+                "Refused while the app root exists; GuardDuty endpoints or groups that block the VPC are reported; then the foundation root is deleted (repositories empty on delete in dev).",
+                "Plan or destroy",
+                "mode is destroy",
             ),
             task(
-                "Verify nothing is left",
-                "post_destroy_check.py: tagged resources plus untagged kinds, 4 passes 60 s apart; any leftover fails.",
+                "Free the secret names",
+                "Dev secrets left pending deletion are deleted without recovery so the next window can reuse the names.",
+                "Plan or destroy",
+                "mode is destroy",
+            ),
+            task(
+                "Nothing left behind",
+                "post_destroy_check.py: NAT gateways, Elastic IPs and every resource tagged with the repository name, up to 4 passes 60 s apart; exit 1 when something is left.",
                 "Verify nothing is left behind",
-                DST,
+                "mode is destroy",
+            ),
+        ],
+    ),
+    # ------------------------------------------------------------------ security-scan.yml
+    "s_drift": stage(
+        "security-scan.yml",
+        "drift",
+        "Template drift",
+        SS + ", 10 min",
+        "This workflow file is generated from the template of the private rules repository; the job checks that it was not edited by hand.",
+        [
+            task(
+                "Rules token available",
+                "Without CHECKOV_RULES_READ_TOKEN: a pull request (Dependabot or fork) gets a warning and the next steps are skipped; any other event fails.",
+                "Check that the rules token is available",
+            ),
+            task(
+                "Check out both repositories",
+                "This repository and the rules repository at the pinned RULES_COMMIT, without persisted credentials.",
+                ["Check out the repository", "Check out the rules at the pinned commit"],
+                "the token is available",
+            ),
+            task(
+                "Python and generator deps",
+                "Python 3.14 and the hash-locked generator requirements of the rules repository.",
+                ["Set up Python", "Install the generator dependencies"],
+                "the token is available",
+            ),
+            task(
+                "Compare with the template",
+                "security_scan generate --check: fails when this copy differs from the template output.",
+                "Compare this copy with the template output",
+                "the token is available",
+            ),
+        ],
+    ),
+    "s_audit": stage(
+        "security-scan.yml",
+        "pip-audit",
+        "pip-audit",
+        SS + ", 30 min",
+        "Audits every Python dependency manifest of the repository for known vulnerabilities.",
+        [
+            task("Check out", "Gets the code.", "Check out the repository"),
+            task(
+                "Python and scan tools",
+                "Python 3.14 and the hash-locked scan tools of .github/security-scan.",
+                ["Set up Python", "Install the scan tools"],
+            ),
+            task(
+                "Audit every manifest",
+                "security_scan pip-audit over every manifest.",
+                "Audit every dependency manifest",
+            ),
+            task(
+                "Note: Snyk skipped",
+                "A notice in the summary while SKIP_SNYK is not 'false'.",
+                "Report that Snyk is skipped",
+                "SKIP_SNYK is not 'false'",
+            ),
+        ],
+    ),
+    "s_snyk": stage(
+        "security-scan.yml",
+        "snyk",
+        "Snyk Open Source",
+        SS + ", 45 min; needs pip-audit; only when SKIP_SNYK is 'false'",
+        "Opt-in Snyk test of every manifest, after a green pip-audit.",
+        [
+            task(
+                "Check out with history",
+                "Gets the code with full history.",
+                "Check out the repository",
+            ),
+            task(
+                "Python and scan tools",
+                "Python 3.14 and the hash-locked scan tools.",
+                ["Set up Python", "Install the scan tools"],
+            ),
+            task(
+                "Test every manifest",
+                "security_scan snyk with SNYK_TOKEN and the repository visibility.",
+                "Test every dependency manifest",
+            ),
+        ],
+    ),
+    "s_leaks": stage(
+        "security-scan.yml",
+        "gitleaks",
+        "gitleaks",
+        SS + ", 20 min",
+        "Scans the commits of the event for secrets.",
+        [
+            task(
+                "Check out with history",
+                "Gets the code with full history.",
+                "Check out the repository with its full history",
+            ),
+            task(
+                "Python and scan tools",
+                "Python 3.14 and the hash-locked scan tools.",
+                ["Set up Python", "Install the scan tools"],
+            ),
+            task(
+                "Scan the commits",
+                "security_scan gitleaks over the pull request range or the pushed range.",
+                "Scan the commits of this event",
+            ),
+        ],
+    ),
+    "s_dep": stage(
+        "security-scan.yml",
+        "dependabot-coverage",
+        "Dependabot coverage",
+        SS + ", 10 min",
+        "Checks that the Dependabot configuration covers every dependency manifest.",
+        [
+            task("Check out", "Gets the code.", "Check out the repository"),
+            task(
+                "Python and scan tools",
+                "Python 3.14 and the hash-locked scan tools.",
+                ["Set up Python", "Install the scan tools"],
+            ),
+            task(
+                "Check Dependabot config",
+                "security_scan dependabot-check.",
+                "Check the Dependabot configuration",
             ),
         ],
     ),
@@ -429,47 +642,35 @@ stages = {
         "custom-rules-scan.yml",
         "custom-rules-scan",
         "Custom rules scan",
-        "ubuntu-latest, 15 min; runs the rules tool of nubesegura-checkov-custom-rules at v1.2.1 (pinned by commit)",
-        "Scans the repository root (templates/, modules/, environments/) with only the organization custom Checkov controls of the target environment and blocks on a failure without a valid exception. No AWS access; no deploy workflow waits for it.",
+        "ubuntu-latest, 15 min; skipped when RUN_CI_ON_GITHUB is 'false' and on pull requests from Dependabot or a fork",
+        "Runs the organization custom Checkov rules of the private rules repository (pinned commit, v1.2.1) on the aws/ folder, with the controls of the target environment.",
         [
             task(
-                "Check out this repository",
-                "Gets this repository into app/, without keeping the credentials.",
-                "Check out this repository",
+                "Check out this repository", "Gets the code into app/.", "Check out this repository"
             ),
             task(
-                "Check out rules (read token)",
-                "Clones the private rules repository at the pinned commit of v1.2.1 with the secret CHECKOV_RULES_READ_TOKEN; a missing or invalid token fails here.",
+                "Check out the rules",
+                "Clones the private rules repository at the pinned commit with CHECKOV_RULES_READ_TOKEN; a missing or invalid token fails here.",
                 "Check out the rules",
             ),
             task(
-                "Set up Python 3.12",
-                "Python 3.12 with the pip cache of the rules requirements.",
+                "Set up Python",
+                "Python 3.14 with the pip cache of the rules requirements.",
                 "Set up Python",
             ),
             task(
-                "Install Checkov 3.4.12",
-                "pip install of the requirements of the rules repository (Checkov 3.4.12).",
+                "Install Checkov",
+                "pip install of the requirements of the rules repository.",
                 "Install Checkov",
             ),
             task(
                 "Resolve the environment",
-                "custom_scan resolve-env: on a pull request the target branch decides, on a push the pushed branch. develop = dev, main = prod. Another branch would use dev with a notice, but these triggers only start on develop and main.",
+                "custom_scan resolve-env: a pull request uses its target branch, a push the pushed branch; develop = dev, main = prod.",
                 "Resolve the environment",
             ),
             task(
-                "Scan with env controls only",
-                "custom_scan scan runs Checkov on the repository root (SCAN_DIRECTORY .) with only the custom controls of the environment (dev: SC-AWS-S3-001, 003; prod: 001 to 004); built-in checks do not run. CloudFormation: 001 and 002 match the two buckets of templates/storage.yaml; Terraform: 001 to 004 match the two buckets of modules/storage. Resources inside the Fn::ForEach loops of the templates are not evaluated (no bucket is in a loop). A file Checkov cannot parse stops the scan with an error.",
-                "Scan with the custom rules",
-            ),
-            task(
-                "Match central exceptions",
-                "A FAILED result, or a REJECTED-SKIP (an inline Checkov skip is not accepted), becomes EXCEPTED only with a valid entry in exceptions.yaml of the rules repository at the pinned commit; an expired entry blocks again.",
-                "Scan with the custom rules",
-            ),
-            task(
-                "Write summary, give verdict",
-                "Job summary with the rules version, branch, environment and PASSED / FAILED / EXCEPTED / REJECTED-SKIP counts; any FAILED or REJECTED-SKIP left fails the job. No applicable control or no matching resource is green.",
+                "Scan and give the verdict",
+                "custom_scan scan on aws/ with the controls of that environment and the central exceptions file; any failure without a valid exception fails the job. What each control checks lives in the rules repository and is not read by this page.",
                 "Scan with the custom rules",
             ),
         ],
@@ -478,37 +679,53 @@ stages = {
 
 files = {
     "ci.yml": {
-        "role": "Quality gates: backend, the two functions, the CloudFormation templates and the Terraform modules. It never touches AWS.",
+        "role": "Top-level CI: governance, actionlint and the docs check, and it calls the AWS and Azure quality gates. It never touches AWS.",
         "triggers": [
-            "every pull request",
-            "push to any branch or tag (no paths filter)",
+            "pull request to develop or main",
             "called by deploy-dev.yml and deploy-prod.yml",
         ],
     },
+    "aws-ci.yml": {
+        "role": "AWS quality gate (reusable): backend, the two functions, the Terraform reference, CloudFormation, identifiers and the deploy scripts. Offline.",
+        "triggers": ["called by ci.yml"],
+    },
+    "azure-ci.yml": {
+        "role": "Azure placeholder gate (reusable): only checks that the azure folder exists.",
+        "triggers": ["called by ci.yml"],
+    },
     "deploy-dev.yml": {
-        "role": "Entry point of dev: runs CI, then the deployment with environment dev. Gate on the deploy job: if github.event_name == 'workflow_dispatch' || vars.DEPLOY_ON_PUSH == 'true'.",
+        "role": "Entry point of dev: runs CI, then the deployment with environment dev. Both jobs run on a manual run, or on a push when RUN_CI_ON_GITHUB is not 'false' and DEPLOY_ON_PUSH is 'true'.",
         "triggers": [
-            "push to develop (CI only, unless the repository variable DEPLOY_ON_PUSH is 'true')",
-            "manual (no inputs): always deploys after CI",
+            "push to develop (nothing runs unless DEPLOY_ON_PUSH is 'true')",
+            "manual, input mode: deploy, review-only or evidence",
         ],
     },
     "deploy-prod.yml": {
-        "role": "Entry point of prod: runs CI, then the deployment with environment prod (approval in the GitHub environment, if configured). Same gate on the deploy job as Deploy DEV.",
+        "role": "Entry point of prod: runs CI, then the deployment with environment prod (mode deploy). Same gate as Deploy DEV.",
         "triggers": [
-            "push to main (CI only, unless the repository variable DEPLOY_ON_PUSH is 'true')",
-            "manual (no inputs): always deploys after CI",
+            "push to main (nothing runs unless DEPLOY_ON_PUSH is 'true')",
+            "manual (no inputs)",
         ],
     },
     "deploy.yml": {
-        "role": "The reusable deployment for dev and prod (one job). IAC_TOOL picks Terraform or CloudFormation.",
+        "role": "The reusable deployment of one environment (one job): offline builds, front checks, foundation root, migration, app root and smoke test.",
         "triggers": ["called by deploy-dev.yml and deploy-prod.yml after CI"],
     },
     "destroy-dev.yml": {
-        "role": "Manual teardown of dev: plan by default, typed confirmation to destroy, with the tool that owns dev. prod has no destroy workflow.",
+        "role": "Manual teardown of dev: plan by default, typed confirmation to destroy. prod has no destroy workflow.",
         "triggers": ["manual (inputs mode, confirm), from develop only"],
     },
+    "security-scan.yml": {
+        "role": "Generated from the template of the rules repository: template drift, pip-audit, Snyk (opt-in), gitleaks and Dependabot coverage.",
+        "triggers": [
+            "pull request to develop or main",
+            "push to develop or main",
+            "weekly, Monday 06:00 UTC",
+            "manual",
+        ],
+    },
     "custom-rules-scan.yml": {
-        "role": "Organization custom Checkov rules on the repository root (templates/, modules/, environments/): runs the rules tool of the rules repository at v1.2.1. Separate from the deploys: nothing waits for it; it blocks a merge only if it is a required status check.",
+        "role": "Organization custom Checkov rules on aws/, with the controls of the target environment. Separate from the deploys: nothing waits for it.",
         "triggers": ["pull request to develop or main", "push to develop or main"],
     },
 }

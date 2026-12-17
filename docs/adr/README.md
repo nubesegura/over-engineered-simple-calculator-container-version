@@ -6,4 +6,6 @@
 - [0004 Alternating-user credential rotation](0004-alternating-user-rotation.md)
 - [0005 Self-signed certificates between load balancer and tasks](0005-self-signed-target-certificates.md)
 - [0006 Route 53 weights owned by shared-resources](0006-route-53-weights-owned-by-shared-resources.md)
-- [0007 CloudFormation deployment, Terraform reference](0007-cloudformation-deploy-terraform-reference.md)
+- [0007 CloudFormation deployment, Terraform reference](0007-cloudformation-deploy-terraform-reference.md) (superseded by 0008 and 0009)
+- [0008 CloudFormation only, two root stacks, guarded change sets](0008-two-root-cloudformation-deployment.md)
+- [0009 Terraform kept as an offline validated reference](0009-terraform-offline-reference.md)

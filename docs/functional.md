@@ -13,6 +13,8 @@ Base paths: `/api/v1` (neutral, shared by every backend) and `/api/ecs/v1` (own 
 | `GET /health` | Used by the load balancer only; needs no token |
 | `OPTIONS <any API path>` | CORS preflight; needs no token; answers with the allowed origin of the environment |
 
+Results are cached for one hour per operation and pair of operands; the response header `X-Cache` is `HIT`, `MISS` or `BYPASS` (no cache available), and the calculation is saved to the history in every case.
+
 Rules: operands within +-1e15 and at most 15 decimal places, computed with `Decimal`. A calculation is saved before the `200` is returned; saving the same `calculation_id` again keeps one row. A saved row is visible to the next history read.
 
 ### Errors
@@ -56,5 +58,5 @@ Do the steps in this order.
 
 1. In the shared-resources repository set the weights back to `sls` (100) and `ecs` (0) and deploy it; confirm the web page works against `sls`. Never destroy a backend that still receives traffic.
 2. Optional: take a manual database snapshot if the data matters (`prod` takes a final snapshot by itself; `dev` does not).
-3. Delete the app root stack, then the foundation root stack. Termination protection and stack policies must be lifted first where they are set, and retained resources (key, ingestion bucket, application secret in `prod`) are removed by hand when no longer needed.
+3. Dev: run the Destroy DEV workflow in mode `plan`, then `destroy` with the repository name typed. It refuses while the `ecs` weight is above 0, switches the NAT off, empties the ingestion bucket, deletes the app root stack and then the foundation root stack, and checks that no NAT gateway, Elastic IP or tagged resource is left. Prod has no destroy workflow: delete the app root stack, then the foundation root stack by hand after lifting termination protection and the stack policies; retained resources (key, ingestion bucket, application secret) are removed by hand when no longer needed.
 4. The KMS key stays pending deletion for 7 days (`dev`) or 30 days (`prod`).

@@ -5,12 +5,11 @@ Usage (from the repository root):
     python scripts/diagrams/architecture/build.py --check    exit 1 when the committed page is not what the sources give
     python scripts/diagrams/architecture/build.py --out FILE write the page somewhere else
 
-Before writing, the data is checked against the real templates: every resource of every template in
-templates/stacks.json (Fn::ForEach loops expanded) must have one row in stacks.py (and no row may name a resource that
-does not exist), the
-imports drawn between stacks are read from the Fn::ImportValue names of the templates, and the scenes must be
-consistent (nodes and edges of the scene, at most 14 visible nodes and 9 steps, known icons, no private data).
-Needs PyYAML (installed with cfn-lint and the SAM CLI in CI).
+Before writing, the data is checked against the real templates: every resource of every nested template named in
+aws/cloudformation/templates/stacks.json must have one row in stacks.py (and no row may name a resource that does
+not exist), the links drawn between nested stacks are read from the parameters the root templates pass, and the
+scenes must be consistent (nodes and edges of the scene, at most 14 visible nodes and 9 steps, known icons, no
+private data). Needs PyYAML (scripts/requirements-dev.txt).
 """
 
 from __future__ import annotations
@@ -26,16 +25,17 @@ from typing import Any
 import yaml
 from layout import NODE, SIZE, ZONES
 from scenes import EDGES, NODES, SCENES
-from stacks import OTHER, RESOURCES, STEPS, UNITS
+from stacks import RESOURCES, ROOTS, UNITS
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
+CFN = REPO / "aws" / "cloudformation"
 PAGE = REPO / "docs" / "architecture-scenarios.html"
-AS_OF = "2026-11-28"
+AS_OF = "2026-12-17"
 SOURCES = (
-    "templates/*.yaml and stacks.json, parameters/*.json, src/backend, src/scheduler, src/rotation, "
-    "scripts/cfn_deploy.py, scripts/iac_owner_guard.py, .github/workflows/deploy*.yml, docs/architecture.md, "
-    "docs/technical.md"
+    "aws/cloudformation/templates (stacks.json, root and nested templates), aws/cloudformation/parameters, "
+    "aws/src (backend, scheduler, rotation), aws/scripts (cfn_deploy.py, cfn_destroy.py, front_checks.py, "
+    "smoke_test.py, images.py), .github/workflows/deploy*.yml and destroy-dev.yml"
 )
 LIMITS = {"nodes": 14, "steps": 9, "title": 18}
 STACK_ROWS = (660, 812)  # below the VPC (node centres outside it) and inside the AWS zone
@@ -109,6 +109,7 @@ ICON_BY_TYPE = {
     "AWS::WAFv2::WebACLAssociation": "waf",
     "AWS::ElastiCache::SubnetGroup": "elasticache-for-redis",
     "AWS::ElastiCache::ReplicationGroup": "elasticache-for-redis",
+    "AWS::CloudFormation::Stack": "cfn-stack",
 }
 GROUP_BY_SERVICE = {
     "EC2": "EC2 and VPC",
@@ -132,6 +133,7 @@ GROUP_BY_SERVICE = {
     "ElasticLoadBalancingV2": "Elastic Load Balancing",
     "WAFv2": "WAF",
     "ElastiCache": "ElastiCache",
+    "CloudFormation": "CloudFormation",
 }
 NAME_KEYS = (
     "Name",
@@ -157,7 +159,6 @@ NAME_KEYS = (
     "GroupName",
     "InstanceProfileName",
 )
-IMPORT = re.compile(r"stk-\$\{RegionCode\}-\$\{Context\}-([a-z]+)-\$\{EnvType\}:")
 
 
 # ---------------------------------------------------------------- templates
@@ -181,71 +182,57 @@ def _tag(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
 CfnLoader.add_multi_constructor("!", _tag)
 
 
-def expand_foreach(template: dict[str, Any]) -> dict[str, Any]:
-    """Resources with every Fn::ForEach loop of AWS::LanguageExtensions expanded (one level, as in the templates)."""
-    out: dict[str, Any] = {}
-    for key, body in (template.get("Resources") or {}).items():
-        if not key.startswith("Fn::ForEach::"):
-            out[key] = body
-            continue
-        var, items, fragment = body
-        for item in items:
-            text = (
-                json.dumps(fragment).replace("${" + var + "}", item).replace("&{" + var + "}", item)
-            )
-            for logical, res in json.loads(text).items():
-                if logical in out:
-                    raise SystemExit(f"FAIL {key}: {logical} is defined twice")
-                out[logical] = res
-    return {**template, "Resources": out}
+def load_template(path: Path) -> dict[str, Any]:
+    """One template, short tags kept (CfnLoader is a SafeLoader subclass)."""
+    text = path.read_text(encoding="utf-8")
+    data: dict[str, Any] = yaml.load(text, Loader=CfnLoader)  # noqa: S506
+    return data
 
 
 def read_templates(
     repo: Path,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
-    """stacks.json entries (dev), parsed templates per unit, and the naming values of parameters/dev.json."""
-    stacks = json.loads((repo / "templates" / "stacks.json").read_text(encoding="utf-8"))
-    entries: list[dict[str, Any]] = stacks["environments"]["dev"]
-    prod_units = [e["unit"] for e in stacks["environments"]["prod"]]
-    if prod_units != [e["unit"] for e in entries]:
-        raise SystemExit(
-            "FAIL stacks.json: dev and prod list different units; the page assumes one list"
-        )
-    templates = {
-        e["unit"]: expand_foreach(
-            yaml.load((repo / e["template"]).read_text(encoding="utf-8"), Loader=CfnLoader)  # noqa: S506 - safe
-        )
-        for e in entries
-    }
-    params = json.loads((repo / "parameters" / "dev.json").read_text(encoding="utf-8"))[
-        "Parameters"
-    ]
+    """Nested stacks in deploy order (both roots), parsed templates per unit and root, and the naming values.
+
+    Each entry: unit, logical id, root, template (path from the repository root), sam. The templates dict holds
+    every nested template by unit and every root template by root name.
+    """
+    stacks = json.loads((CFN / "templates" / "stacks.json").read_text(encoding="utf-8"))
+    entries: list[dict[str, Any]] = []
+    templates: dict[str, dict[str, Any]] = {}
+    for root, spec in stacks["roots"].items():
+        templates[root] = load_template(CFN / spec["template"])
+        for nested in spec["nestedStacks"]:
+            unit = nested["logicalId"].removesuffix("Stack").lower()
+            entries.append(
+                {
+                    "unit": unit,
+                    "logical": nested["logicalId"],
+                    "root": root,
+                    "template": f"aws/cloudformation/{nested['template']}",
+                    "sam": bool(nested.get("sam")),
+                }
+            )
+            templates[unit] = load_template(CFN / nested["template"])
+    dev = stacks["environments"]["dev"]
+    params = json.loads((CFN / dev["parameters"]).read_text(encoding="utf-8"))["Parameters"]
     values = {
-        "RegionCode": params["RegionCode"],
+        "StrippedRegion": params["StrippedRegion"],
         "Context": params["Context"],
-        "region": stacks["region"],
+        "region": dev["region"],
     }
+    for root, name in dev["rootStacks"].items():
+        values[f"stack:{root}"] = name.removesuffix("-dev") + "-<env>"
     return entries, templates, values
 
 
-def imports_of(template: Any) -> set[str]:
-    found: set[str] = set()
-
-    def walk(x: Any) -> None:
-        if isinstance(x, dict):
-            for k, v in x.items():
-                if k == "Fn::ImportValue":
-                    text = v.get("Fn::Sub") if isinstance(v, dict) else v
-                    found.update(
-                        IMPORT.findall(text if isinstance(text, str) else json.dumps(text))
-                    )
-                walk(v)
-        elif isinstance(x, list):
-            for v in x:
-                walk(v)
-
-    walk(template)
-    return found
+def nested_inputs(root_template: dict[str, Any], logical: str) -> set[str]:
+    """Nested stacks of the same root whose outputs feed the parameters of nested stack `logical`."""
+    props = (root_template["Resources"][logical].get("Properties") or {}).get("Parameters") or {}
+    text = json.dumps(props)
+    found = set(re.findall(r"\b(\w+)Stack\.Outputs\.", text))
+    found |= set(re.findall(r'"(\w+)Stack", "Outputs\.', text))
+    return {f.lower() for f in found}
 
 
 def resource_name(props: dict[str, Any], stack: str, values: dict[str, str]) -> str:
@@ -267,9 +254,9 @@ def resource_name(props: dict[str, Any], stack: str, values: dict[str, str]) -> 
     if not isinstance(raw, str):
         return ""
     subs = {
-        "RegionCode": values["RegionCode"],
+        "StrippedRegion": values["StrippedRegion"],
         "Context": values["Context"],
-        "EnvType": "<env>",
+        "EnvironmentType": "<env>",
         "AWS::AccountId": "<account-id>",
         "AWS::Region": values["region"],
         "AWS::Partition": "aws",
@@ -280,174 +267,274 @@ def resource_name(props: dict[str, Any], stack: str, values: dict[str, str]) -> 
     return "" if "${" in name or name.startswith("com.amazonaws.") else name
 
 
-# ---------------------------------------------------------------- stacks scene and table
+CONDITION_NOTE = {"IsDev": "dev only", "IsProd": "prod only"}
+
+
+def condition_note(cond: str | None, template: dict[str, Any]) -> str:
+    """Plain note for a resource Condition: dev only, prod only, or the parameter that switches it."""
+    if not cond:
+        return ""
+    if cond in CONDITION_NOTE:
+        return CONDITION_NOTE[cond]
+    body = json.dumps((template.get("Conditions") or {}).get(cond, ""))
+    refs = sorted(set(re.findall(r'"Ref": "(\w+)"', body)))
+    return f"only when {', '.join(refs)} is set" if refs else f"only when {cond}"
+
+
+# ---------------------------------------------------------------- stacks scenes and table
+def _stack_edge(
+    sn: dict[str, Any], tn: dict[str, Any], k: int, n: int, lane: int, err: list[str]
+) -> dict[str, Any]:
+    """Route of one dashed link between two stack nodes; `lane` keeps parallel links of a scene apart."""
+    scol, srow = sn["pos"]
+    tcol, trow = tn["pos"]
+    t_at = round((k + 1) / (n + 1), 3)
+    f_at = round(min(0.85, max(0.15, 0.5 + 0.08 * (tcol - scol))), 3)
+    sx, tx = sn["x"] + sn["w"] * f_at, tn["x"] + tn["w"] * t_at
+    ed: dict[str, Any] = {}
+    if srow == trow and abs(scol - tcol) == 1:
+        left = scol < tcol
+        ed.update(fromSide="r" if left else "l", toSide="l" if left else "r")
+    elif srow == trow == 0:
+        y = STACK_ROWS[0] - 10 - 8 * lane
+        ed.update(fromSide="t", toSide="t", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
+    elif srow == trow == 1:
+        y = STACK_ROWS[1] + 62 + 4 * lane
+        ed.update(fromSide="b", toSide="b", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
+    elif srow < trow:
+        y = STACK_ROWS[0] + 66 + 8 * lane
+        ed.update(fromSide="b", toSide="t", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
+    else:
+        err.append("a stack link goes upwards; reorder the slots in stacks.py")
+    return ed
+
+
+def _slot(pos: tuple[int, int]) -> dict[str, Any]:
+    col, line = pos
+    return {"x": STACK_X + STACK_DX * col, "y": STACK_ROWS[line], "w": STACK_W, "pos": pos}
+
+
 def build_stacks(
     entries: list[dict[str, Any]],
     templates: dict[str, dict[str, Any]],
     values: dict[str, str],
     err: list[str],
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    """Nodes, edges and the scene of the Stacks tab, and the STACKS table."""
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Nodes, edges and scenes of the two Stacks tabs, and the STACKS table."""
     units = [e["unit"] for e in entries]
     if set(units) != set(UNITS):
         err.append(f"stacks.py UNITS differ from stacks.json: {sorted(set(units) ^ set(UNITS))}")
-        return {}, {}, {}, []
+        return {}, {}, [], []
+    if set(ROOTS) != {e["root"] for e in entries}:
+        err.append("stacks.py ROOTS differ from the roots of stacks.json")
+        return {}, {}, [], []
     nodes: dict[str, Any] = {}
     edges: dict[str, Any] = {}
-    for e in entries:
-        u = e["unit"]
-        badge = "DEV ONLY" if e.get("onlyIf") else ""
-        stack = e["stack"].removesuffix("-dev") + "-<env>"
-        col, line = UNITS[u]["pos"]
-        nodes[f"s_{u}"] = {
-            "x": STACK_X + STACK_DX * col,
-            "y": STACK_ROWS[line],
-            "w": STACK_W,
-            "pos": (col, line),
+    scenes: list[dict[str, Any]] = []
+    deps: dict[str, list[str]] = {}
+    for root, spec in ROOTS.items():
+        mine = [e for e in entries if e["root"] == root]
+        order = [e["unit"] for e in mine]
+        sid = f"stacks_{root}"
+        stack = values[f"stack:{root}"]
+        nodes[f"s_root_{root}"] = {
+            **_slot(spec["pos"]),
             "kind": "ops",
             "icon": "cfn-stack",
-            "title": u,
-            "sub": "SAM stack" if e["sam"] else "CFN stack",
-            "detail": f"{stack}\n{UNITS[u]['desc']}\nTemplate: {e['template']}.",
-            "scene": "stacks",
-            **({"badge": badge, "bk": "info"} if badge else {}),
+            "title": root,
+            "sub": "root stack",
+            "detail": f"{stack}\n{spec['root']}\nTemplate: aws/cloudformation/templates/root-{root}.yaml.",
+            "scene": sid,
+            "badge": "ROOT",
+            "bk": "info",
         }
-    for nid, o in OTHER.items():
-        nodes[nid] = {**o["slot"], "kind": "client", "icon": "cfn-stack", "scene": "stacks"}
-        nodes[nid].update({k: o[k] for k in ("title", "sub", "detail")})
-
-    deps = {u: sorted(imports_of(templates[u]) - {u}) for u in units}
-    for u, ds in deps.items():
-        late = [d for d in ds if units.index(d) > units.index(u)]
-        if late:
-            err.append(f"stack {u} imports from {late}, which are deployed after it")
-    incoming: dict[str, int] = {}
-    for u in units:
-        tn = nodes[f"s_{u}"]
-        tcol, trow = tn["pos"]
-        for k, d in enumerate(deps[u]):
-            sn = nodes[f"s_{d}"]
-            scol, srow = sn["pos"]
-            n = len(deps[u])
-            t_at = round((k + 1) / (n + 1), 3)
-            f_at = round(min(0.85, max(0.15, 0.5 + 0.08 * (tcol - scol))), 3)
-            ed: dict[str, Any] = {
-                "from": f"s_{d}",
-                "to": f"s_{u}",
-                "kind": "event",
-                "scene": "stacks",
-                "state": "off",
+        for e in mine:
+            u = e["unit"]
+            nodes[f"s_{u}"] = {
+                **_slot(UNITS[u]["pos"]),
+                "kind": "ops",
+                "icon": "cfn-stack",
+                "title": u,
+                "sub": "nested, SAM" if e["sam"] else "nested stack",
+                "detail": f"{stack}-{e['logical']}-<suffix> (nested stack {e['logical']}, name made by CloudFormation)\n{UNITS[u]['desc']}\nTemplate: {e['template']}.",
+                "scene": sid,
             }
-            sx, tx = sn["x"] + sn["w"] * f_at, tn["x"] + tn["w"] * t_at
-            if srow == trow and abs(scol - tcol) == 1:
-                left = scol < tcol
-                ed.update(fromSide="r" if left else "l", toSide="l" if left else "r")
-            elif srow == trow == 0:
-                y = STACK_ROWS[0] - 10 - 8 * k
-                ed.update(fromSide="t", toSide="t", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
-            elif srow == trow == 1:
-                y = STACK_ROWS[1] + 62 + 4 * k
-                ed.update(fromSide="b", toSide="b", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
-            elif srow < trow:
-                y = STACK_ROWS[0] + 66 + 8 * k
-                ed.update(fromSide="b", toSide="t", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
-            else:
-                err.append(f"stack edge {d} -> {u} goes upwards; reorder the slots in stacks.py")
-            edges[f"s_{d}__{u}"] = ed
-        incoming[u] = len(deps[u])
-
-    steps: list[dict[str, Any]] = []
-    lit: list[str] = []
-    covered: list[str] = []
-    for st in STEPS:
-        group = units if st["units"] == "all" else st["units"]
-        delta: dict[str, Any] = {
-            "title": st["title"],
-            "text": st["text"],
-            "edges": dict.fromkeys(lit, "off"),
-        }
-        mine = [f"s_{d}__{u}" for u in group for d in deps[u]] if st["units"] != "all" else []
-        if mine:
-            names = ", ".join(f"{u} reads {', '.join(deps[u])}" for u in group if deps[u])
-            delta["text"] += f" Imports: {names}."
-            delta["edges"].update(dict.fromkeys(mine, "on"))
-            delta["flow"] = [mine]
-        delta["pulse"] = [f"s_{u}" for u in group] + (list(OTHER) if st["units"] == "all" else [])
-        steps.append(delta)
-        lit = mine
-        covered += [u for u in group if st["units"] != "all"]
-    if sorted(covered) != sorted(units) or covered != [u for u in units if u in covered]:
-        err.append(f"stacks.py STEPS must walk every unit once, in deploy order: {covered}")
-    scene = {
-        "id": "stacks",
-        "tab": "8. Stacks",
-        "desc": (
-            "What is deployed with IAC_TOOL cloudformation: one CloudFormation (or SAM) stack per unit of "
-            "templates/stacks.json, in deploy order. The dashed lines are the exports each stack imports; the table "
-            "below lists every resource."
-        ),
-        "steps": steps,
-        "late": [],
-        "startDelta": {},
-    }
+        lanes: dict[str, int] = {}
+        for e in mine:
+            u = e["unit"]
+            ds = sorted(nested_inputs(templates[root], e["logical"]) - {u})
+            late = [d for d in ds if d not in order or order.index(d) > order.index(u)]
+            if late:
+                err.append(f"stack {u} reads outputs of {late}, which are not deployed before it")
+            deps[u] = [d for d in ds if d not in late]
+            for k, d in enumerate(deps[u]):
+                sn, tn = nodes[f"s_{d}"], nodes[f"s_{u}"]
+                band = "same" if sn["pos"][1] == tn["pos"][1] else "down"
+                route = _stack_edge(sn, tn, k, len(deps[u]), lanes.get(band, 0), err)
+                if "via" in route:
+                    lanes[band] = lanes.get(band, 0) + 1
+                edges[f"s_{d}__{u}"] = {
+                    "from": f"s_{d}",
+                    "to": f"s_{u}",
+                    "kind": "event",
+                    "scene": sid,
+                    "state": "off",
+                    **route,
+                }
+        extra: list[str] = []
+        if spec.get("input"):
+            col, line = spec["pos"]
+            nodes["s_in_" + root] = {
+                **_slot((col - 1, line)),
+                "kind": "client",
+                "icon": "cfn-stack",
+                "title": "outputs",
+                "sub": "foundation",
+                "detail": spec["input"],
+                "scene": sid,
+            }
+            edges[f"s_in_{root}__root"] = {
+                "from": "s_in_" + root,
+                "to": f"s_root_{root}",
+                "kind": "control",
+                "scene": sid,
+                "state": "off",
+                "fromSide": "r",
+                "toSide": "l",
+            }
+            extra = [f"s_in_{root}__root"]
+        steps: list[dict[str, Any]] = []
+        lit: list[str] = []
+        covered: list[str] = []
+        for i, st in enumerate(spec["steps"]):
+            group = order if st["units"] == "all" else st["units"]
+            delta: dict[str, Any] = {
+                "title": st["title"],
+                "text": st["text"],
+                "edges": dict.fromkeys(lit, "off"),
+            }
+            mine_e = [f"s_{d}__{u}" for u in group for d in deps[u]] if st["units"] != "all" else []
+            if i == 0 and extra:
+                mine_e = extra + mine_e
+            if mine_e:
+                names = "; ".join(
+                    f"{u} reads outputs of {', '.join(deps[u])}" for u in group if deps[u]
+                )
+                if names:
+                    delta["text"] += f" Inputs: {names}."
+                delta["edges"].update(dict.fromkeys(mine_e, "on"))
+                delta["flow"] = [mine_e]
+            delta["pulse"] = [f"s_{u}" for u in group] + (
+                [f"s_root_{root}"] if st["units"] == "all" else []
+            )
+            steps.append(delta)
+            lit = mine_e
+            covered += [u for u in group if st["units"] != "all"]
+        if covered != order:
+            err.append(
+                f"stacks.py ROOTS[{root}] steps must walk every unit once, in deploy order: {covered}"
+            )
+        scenes.append(
+            {
+                "id": sid,
+                "tab": spec["tab"],
+                "desc": spec["desc"],
+                "steps": steps,
+                "late": [],
+                "startDelta": {},
+            }
+        )
 
     table: list[dict[str, Any]] = []
-    for e in entries:
-        u = e["unit"]
-        res: dict[str, Any] = templates[u].get("Resources", {})
-        described = RESOURCES.get(u, {})
-        missing, extra = sorted(set(res) - set(described)), sorted(set(described) - set(res))
-        if missing:
-            err.append(
-                f"stacks.py RESOURCES[{u}] lacks {missing}: describe every resource of {e['template']}"
-            )
-        if extra:
-            err.append(
-                f"stacks.py RESOURCES[{u}] names resources that are not in {e['template']}: {extra}"
-            )
-        stack = e["stack"].removesuffix("-dev") + "-<env>"
-        rows: list[dict[str, Any]] = []
-        for logical, body in res.items():
-            if logical not in described:
+    for root, spec in ROOTS.items():
+        rows = []
+        for e in entries:
+            if e["root"] != root:
                 continue
-            rtype = body["Type"]
-            desc, where = described[logical]
-            icon = ICON_BY_TYPE.get(rtype)
-            if not icon:
-                err.append(f"{u}.{logical}: no icon for type {rtype}; add it to ICON_BY_TYPE")
-                continue
-            row: dict[str, Any] = {
-                "group": GROUP_BY_SERVICE.get(rtype.split("::")[1], rtype.split("::")[1]),
-                "icon": icon,
-                "logical": logical,
-                "type": rtype,
-                "desc": desc,
-            }
-            name = resource_name(body.get("Properties", {}) or {}, stack, values)
-            if name:
-                row["name"] = name
-            if where.startswith("zone:"):
-                row["zone"] = where.split(":", 1)[1]
-            elif where:
-                row["node"] = where
-            rows.append(row)
-        order = list(dict.fromkeys(r["group"] for r in rows))
-        rows.sort(key=lambda r: order.index(r["group"]))
-        tool = ("SAM" if e["sam"] else "CFN") + (", DEV ONLY" if e.get("onlyIf") else "")
+            rows.append(
+                {
+                    "group": "CloudFormation",
+                    "icon": "cfn-stack",
+                    "logical": e["logical"],
+                    "type": "AWS::CloudFormation::Stack",
+                    "desc": ("Nested SAM stack. " if e["sam"] else "Nested stack. ")
+                    + UNITS[e["unit"]]["desc"],
+                    "node": f"s_{e['unit']}",
+                }
+            )
         table.append(
             {
-                "id": f"stk-{u}",
-                "title": u,
-                "tool": tool,
+                "id": f"stk-{root}",
+                "title": f"{root} (root)",
+                "tool": "CFN",
                 "icon": "cfn-stack",
-                "name": stack,
-                "desc": UNITS[u]["desc"],
-                "node": f"s_{u}",
-                "scene": "stacks",
+                "name": values[f"stack:{root}"],
+                "desc": spec["root"],
+                "node": f"s_root_{root}",
+                "scene": f"stacks_{root}",
                 "resources": rows,
             }
         )
-    return nodes, edges, scene, table
+        for e in entries:
+            if e["root"] != root:
+                continue
+            u = e["unit"]
+            res: dict[str, Any] = templates[u].get("Resources", {})
+            described = RESOURCES.get(u, {})
+            missing, extra_r = sorted(set(res) - set(described)), sorted(set(described) - set(res))
+            if missing:
+                err.append(
+                    f"stacks.py RESOURCES[{u}] lacks {missing}: describe every resource of {e['template']}"
+                )
+            if extra_r:
+                err.append(
+                    f"stacks.py RESOURCES[{u}] names resources that are not in {e['template']}: {extra_r}"
+                )
+            stack = f"{values[f'stack:{root}']}-{e['logical']}-<suffix>"
+            out_rows: list[dict[str, Any]] = []
+            for logical, body in res.items():
+                if logical not in described:
+                    continue
+                rtype = body["Type"]
+                desc, where = described[logical]
+                note = condition_note(body.get("Condition"), templates[u])
+                if note:
+                    desc = f"{note[0].upper()}{note[1:]}: {desc[0].lower()}{desc[1:]}"
+                icon = ICON_BY_TYPE.get(rtype)
+                if not icon:
+                    err.append(f"{u}.{logical}: no icon for type {rtype}; add it to ICON_BY_TYPE")
+                    continue
+                row: dict[str, Any] = {
+                    "group": GROUP_BY_SERVICE.get(rtype.split("::")[1], rtype.split("::")[1]),
+                    "icon": icon,
+                    "logical": logical,
+                    "type": rtype,
+                    "desc": desc,
+                }
+                name = resource_name(body.get("Properties", {}) or {}, stack, values)
+                if name:
+                    row["name"] = name
+                if where.startswith("zone:"):
+                    row["zone"] = where.split(":", 1)[1]
+                elif where:
+                    row["node"] = where
+                out_rows.append(row)
+            groups = list(dict.fromkeys(r["group"] for r in out_rows))
+            out_rows.sort(key=lambda r: groups.index(r["group"]))
+            table.append(
+                {
+                    "id": f"stk-{u}",
+                    "title": f"{u} (nested in {root})",
+                    "tool": "SAM" if e["sam"] else "CFN",
+                    "icon": "cfn-stack",
+                    "name": stack,
+                    "desc": UNITS[u]["desc"],
+                    "node": f"s_{u}",
+                    "scene": f"stacks_{root}",
+                    "resources": out_rows,
+                }
+            )
+    return nodes, edges, scenes, table
 
 
 # ---------------------------------------------------------------- scenes
@@ -569,11 +656,11 @@ def block(name: str, value: dict[str, Any] | list[Any]) -> str:
 def render(repo: Path) -> tuple[bytes, list[str], str]:
     err: list[str] = []
     entries, templates, values = read_templates(repo)
-    s_nodes, s_edges, s_scene, table = build_stacks(entries, templates, values, err)
+    s_nodes, s_edges, s_scenes, table = build_stacks(entries, templates, values, err)
     strip = ("scene", "pos")
     nodes = {**NODES, **s_nodes}
     edges = {**EDGES, **s_edges}
-    scenes = [*SCENES, s_scene] if s_scene else list(SCENES)
+    scenes = [*SCENES, *s_scenes]
     states, page_scenes = check_and_states(nodes, edges, scenes, table, err)
 
     used_icons = {n["icon"] for n in nodes.values()} | {z["icon"] for z in ZONES if z.get("icon")}

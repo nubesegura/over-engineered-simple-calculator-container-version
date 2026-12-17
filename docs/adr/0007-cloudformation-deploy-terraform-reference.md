@@ -1,6 +1,6 @@
 # ADR 0007: CloudFormation deployment, Terraform reference
 
-Status: Accepted
+Status: Superseded by [ADR 0008](0008-two-root-cloudformation-deployment.md) (deployment) and [ADR 0009](0009-terraform-offline-reference.md) (Terraform reference)
 
 ## Context
 
