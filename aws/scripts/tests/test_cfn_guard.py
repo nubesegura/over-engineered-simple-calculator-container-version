@@ -12,6 +12,7 @@ import cfn_guard
 from fakes import client_error
 
 STACK = "AWS::CloudFormation::Stack"
+POLICY = "AWS::SecretsManager::ResourcePolicy"
 TASK = "AWS::ECS::TaskDefinition"
 
 
@@ -159,6 +160,65 @@ def test_a_refused_replacement_names_its_causes() -> None:
     assert "Properties/QueueName/recreate=Always/eval=Dynamic/ParameterReference/SomeParameter" in message
 
 
+def policy_change(*extra: dict[str, Any], name: str = "MasterSecretPolicy") -> dict[str, Any]:
+    entry: Any = change("Modify", name, POLICY, "True")
+    entry["ResourceChange"]["Details"] = [
+        {"Target": {"Attribute": "Properties", "Name": "ResourcePolicy", "RequiresRecreation": "Never"}},
+        {
+            "Target": {"Attribute": "Properties", "Name": "SecretId", "RequiresRecreation": "Always"},
+            "Evaluation": "Static",
+            "ChangeSource": "ParameterReference",
+            "CausingEntity": "MasterSecretArn",
+        },
+        {
+            "Target": {"Attribute": "Properties", "Name": "SecretId", "RequiresRecreation": "Always"},
+            "Evaluation": "Dynamic",
+            "ChangeSource": "DirectModification",
+        },
+        *extra,
+    ]
+    result: dict[str, Any] = entry
+    return result
+
+
+def test_the_master_secret_policy_replacement_is_allowed_only_for_the_secret_arn_parameter() -> None:
+    cfn = GuardCfn()
+    nested(cfn, {"ClusterStack": [policy_change()]})
+    check(cfn)
+    assert cfn.deleted == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {
+            "Target": {"Attribute": "Properties", "Name": "SecretId", "RequiresRecreation": "Always"},
+            "ChangeSource": "ParameterReference",
+            "CausingEntity": "OtherParameter",
+        },
+        {"Target": {"Attribute": "Properties", "Name": "Other", "RequiresRecreation": "Conditional"}},
+    ],
+)
+def test_the_master_secret_policy_replacement_with_another_cause_is_refused(extra: dict[str, Any]) -> None:
+    cfn = GuardCfn()
+    nested(cfn, {"ClusterStack": [policy_change(extra)]})
+    assert len(refused(cfn)) == 1
+
+
+def test_the_master_secret_policy_replacement_without_details_is_refused() -> None:
+    cfn = GuardCfn()
+    entry = change("Modify", "MasterSecretPolicy", POLICY, "True")
+    nested(cfn, {"ClusterStack": [entry]})
+    assert len(refused(cfn)) == 1
+
+
+@pytest.mark.parametrize(("stack", "name"), [("OtherStack", "MasterSecretPolicy"), ("ClusterStack", "AnotherPolicy")])
+def test_the_master_secret_policy_rule_does_not_cover_another_stack_or_resource(stack: str, name: str) -> None:
+    cfn = GuardCfn()
+    nested(cfn, {stack: [policy_change(name=name)]})
+    assert len(refused(cfn)) == 1
+
+
 def test_a_nested_stack_change_without_a_change_set_id_is_refused() -> None:
     cfn = GuardCfn()
     cfn.add("root-set", [change("Modify", "NetworkStack", STACK, "False")])
@@ -235,9 +295,9 @@ def write_allowlist(path: Path, **overrides: Any) -> Path:
     return path
 
 
-def test_the_shipped_allow_list_loads_and_allows_only_task_definitions() -> None:
+def test_the_shipped_allow_list_loads_and_allows_only_task_definitions_and_the_master_secret_policy() -> None:
     allowlist = cfn_guard.load_allowlist()
-    assert [rule.type for rule in allowlist.replacements] == [TASK]
+    assert [rule.type for rule in allowlist.replacements] == [TASK, POLICY]
 
 
 def test_an_allow_list_naming_a_protected_type_is_refused(tmp_path: Path) -> None:

@@ -7,7 +7,9 @@ an unknown action, a nested stack change without `ChangeSetId`, a describe error
 set below a nested one refuse the whole root change set.
 
 The only exception is the closed allow-list in `guard_allowlist.json`: the replacement of an
-`AWS::ECS::TaskDefinition`. A VPC, a subnet or a security group is never removed or replaced, and no allow-list
+`AWS::ECS::TaskDefinition`, and the replacement of the master secret policy of one nested stack when the only
+cause is the stack parameter that carries the secret ARN (a nested stack output the change set cannot resolve).
+A VPC, a subnet or a security group is never removed or replaced, and no allow-list
 entry can change that: a list that names a protected type is itself refused.
 """
 
@@ -44,14 +46,39 @@ class GuardRefusedError(Exception):
 
 
 @dataclass(frozen=True)
+class _Cause:
+    """The only recreation cause a narrow rule accepts: one property, driven only by one parameter."""
+
+    property: str
+    parameter: str
+
+    def accepts(self, detail: dict[str, Any]) -> bool:
+        """True when there are details and every recreating one targets the property with no other cause."""
+        details = detail.get("Details") or []
+        if not details:
+            return False
+        for item in details:
+            target = item.get("Target") or {}
+            if target.get("RequiresRecreation") == "Never":
+                continue
+            if target.get("Name") != self.property or item.get("CausingEntity") not in (None, self.parameter):
+                return False
+        return True
+
+
+@dataclass(frozen=True)
 class _Rule:
     type: str
     pattern: re.Pattern[str]
+    scope: re.Pattern[str] | None = None
+    cause: _Cause | None = None
 
-    def matches(self, detail: dict[str, Any]) -> bool:
-        return detail.get("ResourceType") == self.type and bool(
-            self.pattern.match(str(detail.get("LogicalResourceId")))
-        )
+    def matches(self, detail: dict[str, Any], scope: str = "") -> bool:
+        if detail.get("ResourceType") != self.type or not self.pattern.match(str(detail.get("LogicalResourceId"))):
+            return False
+        if self.scope is not None and not self.scope.match(scope):
+            return False
+        return self.cause is None or self.cause.accepts(detail)
 
 
 @dataclass(frozen=True)
@@ -64,12 +91,23 @@ class AllowList:
 EMPTY_ALLOWLIST = AllowList(())
 
 
+def _load_rule(entry: dict[str, Any]) -> _Rule:
+    scope = entry.get("scopePattern")
+    cause = entry.get("onlyCause")
+    return _Rule(
+        str(entry["type"]),
+        re.compile(entry["idPattern"]),
+        re.compile(scope) if scope is not None else None,
+        _Cause(str(cause["property"]), str(cause["parameter"])) if cause is not None else None,
+    )
+
+
 def load_allowlist(path: Path = ALLOWLIST_FILE) -> AllowList:
     """Read the allow-list data file; a malformed file or a protected type raises GuardRefusedError."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         protected = {str(item) for item in data["protectedTypes"]}
-        rules = tuple(_Rule(str(r["type"]), re.compile(r["idPattern"])) for r in data["replacements"])
+        rules = tuple(_load_rule(r) for r in data["replacements"])
     except (OSError, ValueError, KeyError, TypeError, re.error) as exc:
         raise GuardRefusedError([f"the guard allow-list cannot be read ({type(exc).__name__})"]) from exc
     if protected != PROTECTED_TYPES:
@@ -112,8 +150,8 @@ def _causes(detail: dict[str, Any]) -> str:
     return f" [causes: {'; '.join(parts)}]" if parts else ""
 
 
-def _allowed(rules: tuple[_Rule, ...], detail: dict[str, Any]) -> bool:
-    return any(rule.matches(detail) for rule in rules)
+def _allowed(rules: tuple[_Rule, ...], detail: dict[str, Any], scope: str = "") -> bool:
+    return any(rule.matches(detail, scope) for rule in rules)
 
 
 def resource_violations(
@@ -137,7 +175,7 @@ def resource_violations(
             )
             continue
         if action == "Modify":
-            replaced = detail.get("Replacement") == "True" and _allowed(allowlist.replacements, detail)
+            replaced = detail.get("Replacement") == "True" and _allowed(allowlist.replacements, detail, scope)
             if detail.get("Replacement") != "False" and not replaced:
                 violations.append(f"Modify with Replacement={detail.get('Replacement')}: {label}{_causes(detail)}")
             continue

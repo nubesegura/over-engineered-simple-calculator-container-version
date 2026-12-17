@@ -1,5 +1,5 @@
 {
-  "description": "Closed allow-list of the change set guard (design annex A1, finding L7). It applies to every nested stack of both roots. A replacement entry lets one stateless resource be replaced in place (Modify with Replacement True); its Remove is never allowed. protectedTypes can never be removed or replaced, whatever an allow-list entry says: the network is not recreated by a deploy.",
+  "description": "Closed allow-list of the change set guard (design annex A1, finding L7). It applies to every nested stack of both roots. A replacement entry lets one stateless resource be replaced in place (Modify with Replacement True); its Remove is never allowed. protectedTypes can never be removed or replaced, whatever an allow-list entry says: the network is not recreated by a deploy. The ResourcePolicy entry is narrow: only ClusterStack/MasterSecretPolicy, and only when SecretId driven by the MasterSecretArn parameter is the sole recreation cause (the value is a nested stack output unknown at change set time).",
   "protectedTypes": [
     "AWS::EC2::VPC",
     "AWS::EC2::Subnet",
@@ -9,6 +9,15 @@
     {
       "type": "AWS::ECS::TaskDefinition",
       "idPattern": "^[A-Za-z0-9]+$"
+    },
+    {
+      "type": "AWS::SecretsManager::ResourcePolicy",
+      "idPattern": "^MasterSecretPolicy$",
+      "scopePattern": "^ClusterStack$",
+      "onlyCause": {
+        "property": "SecretId",
+        "parameter": "MasterSecretArn"
+      }
     }
   ]
 }
