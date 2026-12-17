@@ -264,7 +264,8 @@ Resources:
             Condition:
               StringNotLike:
                 aws:PrincipalArn:
-                  - !GetAtt MigrateTaskRole.Arn
+                  # Built from the fixed role name (not GetAtt) so a change to the role never marks this policy as replaced.
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/iamr-${StrippedRegion}-${Context}-ecs-migrate-task-${EnvironmentType}"
                   - !Ref RotationFunctionRoleArn
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
               Bool:
