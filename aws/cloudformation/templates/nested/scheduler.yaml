@@ -154,13 +154,16 @@ Resources:
                   - ec2:DescribeNatGateways
                   - ec2:DescribeRouteTables
                 Resource: "*"
-              - Sid: CreateTaggedNatGateway
+              - Sid: UseOwnSubnetAndEipForNatGateway
                 Effect: Allow
                 Action: ec2:CreateNatGateway
                 Resource:
                   - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${PublicSubnetId}"
                   - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${EipAllocationId}"
-                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*"
+              - Sid: CreateTaggedNatGateway
+                Effect: Allow
+                Action: ec2:CreateNatGateway
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*"
                 Condition:
                   StringEquals:
                     aws:RequestTag/Name: !Sub "nat-${StrippedRegion}-${Context}-ecs-${EnvironmentType}"
