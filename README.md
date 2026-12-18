@@ -21,7 +21,7 @@ GitHub Actions workflows; every change set passes a guard against unexpected rep
 validated reference without the cache. See [technical documentation](docs/technical.md#delivery) and
 [ADR 0008](docs/adr/0008-two-root-cloudformation-deployment.md).
 
-Diagrams: [layers](docs/architect_layers.png), [components](docs/architect_components.png), [architecture scenarios](docs/architecture-scenarios.html) and [workflows animation](docs/workflows-flow-animation.html).
+Diagrams: [layers](docs/architect_layers.png), [components](docs/architect_components.png), [architecture scenarios](docs/architecture-scenarios.html), [workflows animation](docs/workflows-flow-animation.html), [security groups](docs/security-groups-flow.html) and [HTTP status codes](docs/http-status-codes-flow-animation.html).
 
 The API answers on `/api/v1` (shared by every backend) and `/api/ecs/v1` (its own prefix): `POST /<add|sub|mul|div>` and
 `GET /history`. Every method except the CORS preflight needs `Authorization: Bearer <Cognito ID token>`.
