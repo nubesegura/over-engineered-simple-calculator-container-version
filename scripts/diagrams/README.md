@@ -6,6 +6,8 @@
 | `docs/architect_components.drawio` (+ `.png`) | `architect_components.py` |
 | `docs/architecture-scenarios.html` | `architecture/build.py` |
 | `docs/workflows-flow-animation.html` | `workflows/build.py` |
+| `docs/security-groups-flow.html` | `security-groups/build.py` |
+| `docs/http-status-codes-flow-animation.html` | `http-status-codes/build.py` |
 
 Shared files: `drawio_lib.py` (copy of the diagram library), `cfn_inventory.py` (reads
 `aws/cloudformation/templates/stacks.json`, the root and nested templates and the dev parameter file, and gives

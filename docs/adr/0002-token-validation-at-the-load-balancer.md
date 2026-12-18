@@ -12,4 +12,4 @@ The ALB listener rules use the `jwt-validation` action (issuer, JWKS of the pool
 
 ## Consequences
 
-Rejections are produced by the load balancer, so their status and body are not customizable. The load balancer must reach the JWKS URL: its security group needs egress TCP 443 (rule `alb_jwks`); without it the rule fails with a 500. The smoke test sends no valid token, so an alarm on `HTTPCode_ELB_5XX_Count` (sum of at least 5 in 5 minutes) covers that failure.
+Rejections are produced by the load balancer, so their status and body are not customizable. The load balancer must reach the JWKS URL: its security group needs egress TCP 443 (egress rule of `AlbSecurityGroup` in the network nested stack; `alb_jwks` in the Terraform reference); without it the rule fails with a 500. The smoke test sends no valid token, so an alarm on `HTTPCode_ELB_5XX_Count` (sum of at least 5 in 5 minutes) covers that failure.

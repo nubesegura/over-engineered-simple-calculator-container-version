@@ -13,19 +13,19 @@ Decisions: [adr/](adr/README.md).
 
 Each HTTP service mounts only its routes under `/api/v1` and `/api/ecs/v1`, plus `/health`, and listens on TCP 8443 over HTTPS with a throwaway self-signed certificate generated at start (`adapters/inbound/self_signed_tls.py`, written under `TLS_DIRECTORY`; [ADR 0005](adr/0005-self-signed-target-certificates.md)). Cross-cutting behavior (correlation id, CORS headers on every response, error shape) is one ASGI middleware. A service fails fast when a required setting is missing, except with `ENVIRONMENT=local`.
 
-Environment variables of the HTTP services: `ENVIRONMENT`, `SERVICE_NAME`, `APP_SECRET_ARN`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `ALERT_TOPIC_ARN`, `CORS_ALLOWED_ORIGIN`, `TLS_DIRECTORY`. The ingest job needs `INGEST_BUCKET` and `INGEST_KEY` (set by the EventBridge target). The migrate task uses `MASTER_SECRET_ARN`, `APP_SECRET_ARN`, `DB_HOST`, `DB_PORT`, `DB_NAME` and `MIGRATIONS_DIRECTORY`.
+Environment variables of the HTTP services: `ENVIRONMENT`, `SERVICE_NAME`, `APP_SECRET_ARN`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `ALERT_TOPIC_ARN`, `CORS_ALLOWED_ORIGIN`, `TLS_DIRECTORY`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_TLS`. The ingest job needs `INGEST_BUCKET` and `INGEST_KEY` (set by the EventBridge target). The migrate task uses `MASTER_SECRET_ARN`, `APP_SECRET_ARN`, `DB_HOST`, `DB_PORT`, `DB_NAME` and `MIGRATIONS_DIRECTORY`.
 
 ## Database
 
 PostgreSQL 17 on RDS (`db.t4g.micro`, gp3 20 GB, Single-AZ, CMK, `rds.force_ssl=1`, private subnets). Schema through versioned SQL in `aws/src/backend/migrations/` (`0001_create_calculations.sql`, `0002_application_role.sql`), applied by the `migrate` task from the pipeline; services never change the schema.
 
-Identities: the master user (`calcadmin`, secret managed by RDS, rotated every 3 days) is read only by the migrate task, the rotation function and account administrators (secret policy). Services and the ingest job use `calc_app`, a login user that belongs to the group role `calc_app_rw` (select and insert on `calculations`). Its secret `sm-useast2-oecalc-app-<env>` rotates every 3 days with the alternating-user strategy through `aws/src/rotation/` (a Lambda in the private subnets). Clients keep a pool and reconnect with the current secret version when a new connection is rejected. See [ADR 0004](adr/0004-alternating-user-rotation.md).
+Identities: the master user (`calcadmin`, secret managed by RDS, rotated every 3 days) is read only by the migrate task, the rotation function and account administrators (secret policy). Services and the ingest job use `calc_app`, a login user that belongs to the group role `calc_app_rw` (select and insert on `calculations`). Its secret `sm-useast2-oecalc-ecs-app-<env>` rotates every 3 days with the alternating-user strategy through `aws/src/rotation/` (a Lambda in the private subnets). Clients keep a pool and reconnect with the current secret version when a new connection is rejected. See [ADR 0004](adr/0004-alternating-user-rotation.md).
 
 ## Edge
 
 The ALB listens on 443 (policy `ELBSecurityPolicy-TLS13-1-2-2021-06`, certificate read from SSM `/oecalc/<env>/api-certificate-arn`, published by shared-resources). The default action is a JSON 404. Per service there are two listener rules: a preflight rule (method `OPTIONS`, no token; priorities 10 to 50) and a token rule (priorities 110 to 150) whose first action is `jwt-validation` (issuer, JWKS of the pool, `aud`, `token_use`) and second a forward. HTTP 80 redirects to HTTPS. Target groups use HTTPS to the task port with a `/health` check.
 
-The load balancer security group needs egress TCP 443 (rule `alb_jwks`) to download the JWKS; without it the rule returns a 500 produced by the load balancer (`JWKSRequestTimeout`). See [ADR 0002](adr/0002-token-validation-at-the-load-balancer.md).
+The load balancer security group needs egress TCP 443 (egress rule of `AlbSecurityGroup` in the network nested stack; `alb_jwks` in the Terraform reference) to download the JWKS; without it the rule returns a 500 produced by the load balancer (`JWKSRequestTimeout`). See [ADR 0002](adr/0002-token-validation-at-the-load-balancer.md).
 
 In `prod` the shared regional WAF ACL (`WAF_ACL_ARN`) is associated. The edge nested stack publishes `/oecalc/<env>/api-backends/ecs/dns-name` and `/oecalc/<env>/api-backends/ecs/hosted-zone-id` for shared-resources.
 

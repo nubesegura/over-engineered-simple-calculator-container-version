@@ -18,6 +18,8 @@ DIAGRAMS = REPO / "scripts" / "diagrams"
 BUILDERS = {
     "docs/workflows-flow-animation.html": DIAGRAMS / "workflows" / "build.py",
     "docs/architecture-scenarios.html": DIAGRAMS / "architecture" / "build.py",
+    "docs/security-groups-flow.html": DIAGRAMS / "security-groups" / "build.py",
+    "docs/http-status-codes-flow-animation.html": DIAGRAMS / "http-status-codes" / "build.py",
     "docs/architect_layers.drawio": DIAGRAMS / "architect_layers.py",
     "docs/architect_components.drawio": DIAGRAMS / "architect_components.py",
 }
