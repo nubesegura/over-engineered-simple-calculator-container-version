@@ -19,16 +19,13 @@ BUILDERS = {
     "docs/workflows-flow-animation.html": DIAGRAMS / "workflows" / "build.py",
     "docs/architecture-scenarios.html": DIAGRAMS / "architecture" / "build.py",
     "docs/architect_layers.drawio": DIAGRAMS / "architect_layers.py",
+    "docs/architect_components.drawio": DIAGRAMS / "architect_components.py",
 }
 
 
-@pytest.mark.skip(
-    reason="DIAGRAMS-DEFERRED: builders still read the legacy templates/stacks.json and two "
-    "drawio files are stale; regenerate in task 6.2 (closing) and remove this skip then."
-)
 @pytest.mark.parametrize("builder", BUILDERS.values(), ids=BUILDERS.keys())
 def test_committed_output_is_up_to_date(builder: Path) -> None:
-    # --check writes nothing and needs no browser (the layers PNG is exported by hand).
+    # --check writes nothing and needs no browser (the PNGs are exported and looked at by hand).
     result = subprocess.run(
         [sys.executable, str(builder), "--check"],
         cwd=REPO,
@@ -47,3 +44,21 @@ def test_committed_output_is_up_to_date(builder: Path) -> None:
 def test_every_builder_is_listed() -> None:
     found = set(DIAGRAMS.glob("*/build.py")) | set(DIAGRAMS.glob("architect_*.py"))
     assert found == set(BUILDERS.values())
+
+
+@pytest.mark.parametrize("name", ["architect_layers", "architect_components"])
+def test_detailed_variant_is_written_outside_docs(name: str, tmp_path: Path) -> None:
+    # The detailed variant (name patterns, every resource) goes only to the folder given on the
+    # command line.
+    before = (REPO / "docs" / f"{name}.drawio").read_bytes()
+    result = subprocess.run(
+        [sys.executable, str(DIAGRAMS / f"{name}.py"), "--detailed", str(tmp_path)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / f"{name}_detailed.drawio").is_file()
+    assert (REPO / "docs" / f"{name}.drawio").read_bytes() == before

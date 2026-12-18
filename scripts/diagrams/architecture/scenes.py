@@ -3,7 +3,7 @@
 
 Each node and edge belongs to one scene (its id starts with the scene prefix). build.py hides everything else at
 the start of a scene, so every scene can place its own nodes in the shared zones of layout.py.
-Every claim in a caption must be traceable to templates/, src/, scripts/ or .github/workflows/; the README lists
+Every claim in a caption must be traceable to aws/cloudformation/, aws/src/, aws/scripts/ or .github/workflows/; the README lists
 the sources and what was left out.
 """
 
@@ -79,24 +79,23 @@ def step(title: str, text: str, **kw: Any) -> dict[str, Any]:
 
 
 OPS = ("add", "sub", "mul", "div", "hist")
-OWNER_DOUBT = "templates/edge.yaml, modules/edge and docs/ name the webpage repository as its owner; destroy-dev.yml and README.md name shared-resources."
 
 # Shared texts of nodes that appear in several scenes.
-T_BROWSER = "The web page of the webpage repository, running in the browser. It sends the Cognito ID token of the signed-in user in the Authorization header."
-T_COG = "User pool of the webpage repository. Its pool id and app client id reach this repository as the GitHub variables COGNITO_USER_POOL_ID and COGNITO_APP_CLIENT_ID. The load balancer downloads the public keys (JWKS) of the pool over 443."
-T_ALB = "alb-useast2-oecalc-api-<env> (edge stack), internet-facing in the two public subnets. HTTPS 443 with ELBSecurityPolicy-TLS13-1-2-2021-06 and the certificate named by /oecalc/<env>/api-certificate-arn; HTTP 80 only redirects (301). Two rules per service: preflight (OPTIONS, no token) and token (jwt-validation, then forward over HTTPS to port 8443). Anything else: a JSON 404. Drops invalid header fields; access logs go to the ALB log bucket; deletion protection in prod."
-T_NAT = "nat-useast2-oecalc-<env> in public subnet a with the fixed Elastic IP eip-useast2-oecalc-nat-<env>. Created at 08:00 and deleted at 22:00 (America/Panama) by the scheduler function, so neither CloudFormation nor Terraform owns it. Private tasks reach ECR, Secrets Manager, SNS and CloudWatch Logs through it; S3 goes through the free gateway endpoint."
-T_SEC = "sm-useast2-oecalc-app-<env> (rotation stack): credential of the limited database user calc_app, alternating with calc_app_clone, rotated every 3 days. The task roles of the services and of the ingest job may read this secret and nothing else from Secrets Manager. No VPC endpoint: the API is reached through the NAT."
-T_DB = "rds-useast2-oecalc-<env>: PostgreSQL 17, db.t4g.micro, gp3 20 GB, Single-AZ (owner-accepted), encrypted with the environment key, rds.force_ssl=1, private subnets. Port 5432 only from the services and jobs security groups. Master password managed by RDS in Secrets Manager."
-T_REDIS = "ElastiCache replication group ccl-useast2-oecalc-<env> (cache stack): Redis OSS 7.1, one cache.t4g.micro node, no failover, TLS in transit, encrypted at rest, port 6379 only from the services security group. Only the CloudFormation path deploys it: Terraform has no cache unit, so there REDIS_HOST is not set and the cache is off (X-Cache: BYPASS)."
-T_SNS = "sns-useast2-oecalc-alerts-<env> (security stack), encrypted with the environment key. Publishers: CloudWatch alarms and EventBridge rules of the account (topic policy) and the task roles. One email subscription (secret SUPPORT_EMAIL), confirmed once by the owner."
+T_BROWSER = "The web page of the webpage repository (other repository), running in the browser. It sends the Cognito ID token of the signed-in user in the Authorization header."
+T_COG = "User pool of the webpage repository. Its pool id and app client id reach this repository as the GitHub environment variables COGNITO_USER_POOL_ID and COGNITO_APP_CLIENT_ID (never printed). The load balancer downloads the public keys (JWKS) of the pool over 443."
+T_ALB = "alb-useast2-oecalc-ecs-api-<env> (edge nested stack), internet-facing in the two public subnets, IPv4. HTTPS 443 with ELBSecurityPolicy-TLS13-1-2-2021-06 and the shared-resources certificate named by /oecalc/<env>/api-certificate-arn; HTTP 80 only redirects (301). Two rules per service: preflight (OPTIONS, no token) and token (jwt-validation, then forward over HTTPS to port 8443). Anything else: a JSON 404. Drops invalid header fields; access logs off until the account add-ons offer a log bucket; deletion protection in prod."
+T_NAT = "nat-useast2-oecalc-ecs-<env> in public subnet a with the fixed Elastic IP eip-useast2-oecalc-ecs-nat-<env>. Created and deleted by the scheduler function, so no stack owns it: in dev at 08:00 and 22:00 (America/Panama); in prod the schedules are disabled and every deploy turns it on, so it stays on. Private tasks reach ECR, Secrets Manager, SNS and CloudWatch Logs through it; S3 goes through the free gateway endpoint."
+T_SEC = "sm-useast2-oecalc-ecs-app-<env> (rotation nested stack, KMS): credential of the limited database user calc_app, alternating with calc_app_clone, rotated every 3 days. The task roles of the services and of the ingest job may read this secret and nothing else from Secrets Manager; tasks get only its ARN. No VPC endpoint: the API is reached through the NAT."
+T_DB = "rds-useast2-oecalc-ecs-<env> (database nested stack): PostgreSQL 17, db.t4g.micro, gp3 20 GB, Single-AZ (owner-accepted), encrypted with the environment key, rds.force_ssl=1, private subnets. Port 5432 only from the services and jobs security groups. Master password managed by RDS in Secrets Manager (custom master user)."
+T_REDIS = "ElastiCache replication group ecc-useast2-oecalc-ecs-<env> (cache nested stack): Redis OSS 7.1, one cache.t4g.micro node, no failover, TLS in transit, encrypted at rest, no AUTH, port 6379 only from the services security group. It holds only derived results for one hour."
+T_SNS = "sns-useast2-oecalc-ecs-alerts-<env> (security nested stack), encrypted with the environment key. Publishers: CloudWatch alarms and EventBridge rules of the account (topic policy) and the task roles. One e-mail subscription (GitHub environment secret SUPPORT_EMAIL, NoEcho parameter), confirmed once by the owner."
 T_MAIL = "The support mailbox of the owner (GitHub secret SUPPORT_EMAIL, never written in the repository). Receives every alarm and alert of the environment."
 
 
 def svc_detail(op: str) -> str:
     name = "history" if op == "hist" else op
     image = "history" if op == "hist" else "calc-" + op
-    return f"ECS service ecss-useast2-oecalc-{name}-<env> (services stack): one Fargate task (arm64, 0.25 vCPU, 0.5 GB, read-only root) of task definition ecst-useast2-oecalc-{name}-<env>, image {image} from ECR. HTTPS on 8443 with a self-signed certificate made at start. Private subnets, security group sgp-useast2-oecalc-svc-<env>, no public IP. Its task role reads the application secret and publishes alerts only."
+    return f"ECS service ecss-useast2-oecalc-ecs-{name}-<env> (services nested stack): one Fargate task (arm64, 0.25 vCPU, 0.5 GB, read-only root) of task definition ecst-useast2-oecalc-ecs-{name}-<env>, image {image} from ecr-useast2-oecalc-ecs-{name}-<env>. HTTPS on 8443 with a self-signed certificate made at start. Private subnets, security group sgp-useast2-oecalc-ecs-svc-<env>, no public IP. Its task role reads the application secret and publishes alerts only."
 
 
 # =====================================================================================================
@@ -111,8 +110,7 @@ node(
     "route-53",
     "API DNS name",
     "weighted DNS",
-    "Other repository. The API host name is api.<web page host>; a weighted Route 53 record sends it to this backend or another one. This backend publishes its load balancer in /oecalc/<env>/api-backends/ecs/dns-name and hosted-zone-id. "
-    + OWNER_DOUBT,
+    "shared-resources repository. The API host name is api.<web page host>; a weighted Route 53 alias (weight API_WEIGHT_ECS) sends it to this backend or another one. This backend publishes its load balancer in /oecalc/<env>/api-backends/ecs/dns-name and hosted-zone-id. The records themselves live in the DNS repository.",
 )
 node("q_cog", OTH(640), "auth", "cognito", "Cognito pool", "token keys", T_COG)
 node(
@@ -237,7 +235,7 @@ scene(
     [
         step(
             "The browser looks up the API name",
-            "The web page calls api.<web page host>. The weighted record of the other repository answers with the load balancer of the backend that has weight; this one is registered as ecs.",
+            "The web page calls api.<web page host>. The weighted record of shared-resources answers with the load balancer of the backend that has weight; this one is registered as ecs.",
             flow=["q_br_dns", "~q_br_dns"],
         ),
         step(
@@ -307,7 +305,7 @@ node(
     "s3-bucket",
     "Ingestion bucket",
     "incoming/*.csv",
-    "bckt-useast2-oecalc-ecs-ingest-<account-id>-<env> (storage stack): KMS-encrypted, versioned, Block Public Access, TLS-only policy, EventBridge notifications on. Prefixes incoming/, processed/, rejected/ and reports/; the last three expire after 30 days in dev (90, 90 and 180 in prod).",
+    "bckt-useast2-oecalc-ecs-ingest-<account-id>-<env> (storage nested stack): KMS-encrypted with a bucket key, versioned, Block Public Access, TLS-only policy, EventBridge notifications on. Prefixes incoming/, processed/, rejected/ and reports/; the last three expire after 30 days in dev (90, 90 and 180 in prod).",
 )
 node(
     "i_evb",
@@ -316,7 +314,7 @@ node(
     "eventbridge-rule",
     "Ingest rule",
     "Object Created",
-    "evr-useast2-oecalc-ingest-<env> (ingestion stack): S3 Object Created events of this bucket with a key matching incoming/*.csv. Target: one Fargate task of the ingest task definition in the private subnets, with INGEST_BUCKET and INGEST_KEY set from the event; 2 retries. Its role may run only that task definition and pass its two roles.",
+    "evr-useast2-oecalc-ecs-ingest-<env> (ingestion nested stack): S3 Object Created events of this bucket with a key matching incoming/*.csv. Target: one Fargate task of the ingest task definition in the private subnets, with INGEST_BUCKET and INGEST_KEY set from the event; 3 retries within 1 hour, then the dead-letter queue. Its role may run only that task definition in this cluster and pass its two roles.",
 )
 node(
     "i_task",
@@ -325,7 +323,7 @@ node(
     "ecs-task",
     "ingest task",
     "one-off, Fargate",
-    "Task definition ecst-useast2-oecalc-ingest-<env> (ingestion stack), image ingest, jobs security group, no public IP. Its task role may read and delete incoming/ objects, write the result prefixes, read the application secret and publish alerts; it cannot list the bucket.",
+    "Task definition ecst-useast2-oecalc-ecs-ingest-<env> (ingestion nested stack), image from ecr-useast2-oecalc-ecs-ingest-<env>, jobs security group, no public IP. Its task role may read and delete incoming/ objects, write the result prefixes, read the application secret and publish alerts; it cannot list the bucket.",
 )
 node(
     "i_vpce",
@@ -334,7 +332,7 @@ node(
     "vpc-endpoints",
     "S3 endpoint",
     "gateway, free",
-    "vpce-useast2-oecalc-s3-<env> (network stack): gateway endpoint on the private route table, so S3 traffic (ingestion files, image layers) never uses the NAT gateway.",
+    "vpce-useast2-oecalc-ecs-s3-<env> (network nested stack): gateway endpoint on the private route table, so S3 traffic (ingestion files, image layers) never uses the NAT gateway.",
 )
 node("i_nat", A(372), "edge", "nat", "NAT gateway", "08:00 to 22:00", T_NAT)
 node(
@@ -355,7 +353,7 @@ node(
     "eventbridge-rule",
     "Task failed",
     "EventBridge rule",
-    "evr-useast2-oecalc-task-failed-<env> (ingestion stack): any task of the cluster that stops with a non-zero exit code or never starts sends a readable message (group, task, reason, time) to the alerts topic. It covers the ingest and migrate tasks and the service tasks.",
+    "evr-useast2-oecalc-ecs-task-failed-<env> (ingestion nested stack): any task of the cluster that stops with a non-zero exit code or never starts sends a readable message (group, task, reason, time) to the alerts topic. It covers the ingest and migrate tasks and the service tasks.",
 )
 node(
     "i_alarm",
@@ -364,7 +362,7 @@ node(
     "cw-alarm",
     "Ingest alarm",
     "CloudWatch alarm",
-    "alrm-useast2-oecalc-ingest-failed-invocations-<env> (alarms stack): EventBridge could not start the ingest task for an uploaded file (sum above 0 in 5 minutes). Notifies the alerts topic.",
+    "alrm-useast2-oecalc-ecs-ingest-failed-invocations-<env> (alarms nested stack): EventBridge could not start the ingest task for an uploaded file (sum above 0 in 5 minutes). Notifies the alerts topic.",
 )
 edge(
     "i_up_s3",
@@ -457,6 +455,27 @@ edge(
     labelAt=0.6,
 )
 edge("i_fail_sns", "i_fail", "i_sns", "alert", "", fromSide="l", toSide="r")
+node(
+    "i_dlq",
+    B(3, 0),
+    "ops",
+    "sqs-queue",
+    "Dead letters",
+    "SQS queue",
+    "sqs-useast2-oecalc-ecs-dlq-<env> (security nested stack), encrypted with the environment key, messages kept 14 days. Receives what the ingest and task failed rules could not deliver after their retries, failed NAT schedules and failed asynchronous invocations of the scheduler function. Its alarm alrm-useast2-oecalc-ecs-dlq-not-empty-<env> notifies the alerts topic.",
+)
+edge(
+    "i_evb_dlq",
+    "i_evb",
+    "i_dlq",
+    "event",
+    "undelivered",
+    fromSide="b",
+    toSide="t",
+    fromAt=0.15,
+    via=[[1192, 652], [960, 652]],
+    labelAt=0.7,
+)
 edge(
     "i_evb_alarm",
     "i_evb",
@@ -490,7 +509,7 @@ scene(
         ),
         step(
             "EventBridge starts one task",
-            "The ingest rule matches Object Created for incoming/*.csv and runs one Fargate task in the private subnets, passing the bucket and the key as environment variables. It retries twice.",
+            "The ingest rule matches Object Created for incoming/*.csv and runs one Fargate task in the private subnets, passing the bucket and the key as environment variables.",
             flow=["i_s3_evb", "i_evb_task"],
         ),
         step(
@@ -523,8 +542,8 @@ scene(
         ),
         step(
             "EventBridge cannot start the task",
-            "If EventBridge cannot run the task, the FailedInvocations metric moves and the alarm notifies the topic. No task runs, so no other alert would come.",
-            flow=["i_evb_alarm", "i_alarm_sns", "i_sns_mail"],
+            "If EventBridge cannot run the task, the FailedInvocations metric moves and the alarm notifies the topic. After 3 retries within 1 hour the event goes to the dead-letter queue, whose own alarm also notifies.",
+            flow=[["i_evb_alarm", "i_evb_dlq"], "i_alarm_sns", "i_sns_mail"],
             nodes={
                 "i_task": {"mode": "normal", "badge": ""},
                 "i_alarm": {"badge": "ALARM", "bk": "bad"},
@@ -532,7 +551,15 @@ scene(
             alarm=["i_alarm"],
         ),
     ],
-    late=("i_task_sns", "i_sns_mail", "i_task_fail", "i_fail_sns", "i_evb_alarm", "i_alarm_sns"),
+    late=(
+        "i_task_sns",
+        "i_sns_mail",
+        "i_task_fail",
+        "i_fail_sns",
+        "i_evb_alarm",
+        "i_alarm_sns",
+        "i_evb_dlq",
+    ),
 )
 
 # =====================================================================================================
@@ -545,9 +572,9 @@ node(
     OTH(120),
     "edge",
     "waf",
-    "WAF web ACL",
-    "prod only",
-    "Regional web ACL of another repository, named by the GitHub variable WAF_ACL_ARN. The edge stack associates it with the load balancer in prod only; dev has no WAF. Its rules are not in this repository.",
+    "Web ACL",
+    "optional, none",
+    "Regional web ACL of the account add-ons (other repository). The edge nested stack associates it only when the WebAclArn parameter is set (prod reads it from an SSM name in stacks.json); none exists today, so no environment has a WAF. After 2027-03-31 the front checks of Deploy PROD fail while it is empty (deviation ALB-WAF-PROD).",
 )
 node("j_cog", OTH(560), "auth", "cognito", "Cognito pool", "token keys", T_COG)
 node("j_alb", A(372), "edge", "alb", "Load balancer", "ALB, rules", T_ALB)
@@ -601,11 +628,11 @@ scene(
             nodes={"j_add": {"badge": "405", "bk": "warn"}},
         ),
         step(
-            "prod only: the shared WAF",
-            "In prod the shared regional web ACL inspects every request before the listener rules. What it blocks, and with which status, is defined in the other repository.",
+            "Optional: a web ACL",
+            "When a regional web ACL of the account add-ons is associated (prod only, none exists today) it inspects every request before the listener rules. What it blocks is defined in the other repository.",
             flow=["j_br_alb", "j_alb_waf", "~j_alb_waf"],
             labels={"j_br_alb": "HTTPS 443"},
-            nodes={"j_add": {"badge": ""}, "j_waf": {"badge": "PROD", "bk": "info"}},
+            nodes={"j_add": {"badge": ""}, "j_waf": {"badge": "NOT YET", "bk": "idle"}},
         ),
     ],
 )
@@ -629,7 +656,7 @@ node(
     "cw-alarm",
     "Target 5XX",
     "CloudWatch alarm",
-    "alrm-useast2-oecalc-target-5xx-<env> (alarms stack): the services returned more than 5 responses 5XX in 5 minutes. No traffic counts as not breaching.",
+    "alrm-useast2-oecalc-ecs-target-5xx-<env> (alarms nested stack): the services returned more than 5 responses 5XX in 5 minutes. No traffic counts as not breaching.",
 )
 node(
     "f_a5",
@@ -638,7 +665,7 @@ node(
     "cw-alarm",
     "Edge 5XX",
     "CloudWatch alarm",
-    "alrm-useast2-oecalc-alb-5xx-<env> (alarms stack): the load balancer itself returned at least 5 responses 5XX in 5 minutes, for example when it cannot download the token keys.",
+    "alrm-useast2-oecalc-ecs-alb-5xx-<env> (alarms nested stack): the load balancer itself returned at least 5 responses 5XX in 5 minutes, for example when it cannot download the token keys.",
 )
 node(
     "f_dba",
@@ -647,7 +674,7 @@ node(
     "cw-alarm",
     "DB alarms",
     "3 alarms",
-    "Alarms of the alarms stack on the instance: free storage under 2 GiB, more than 60 connections, CPU above 80 percent. A missing datapoint counts as breaching.",
+    "Alarms of the alarms nested stack on the instance: free storage under 2 GiB, more than 60 connections, CPU above 80 percent. A missing datapoint counts as breaching.",
 )
 edge("f_br_alb", "f_br", "f_alb", "call", "HTTPS 443", fromSide="r", toSide="l", labelAt=0.3)
 edge("f_alb_add", "f_alb", "f_add", "call", "forward", fromSide="r", toSide="l", labelAt=0.5)
@@ -845,7 +872,7 @@ node(
     "Load balancer",
     "health checks",
     T_ALB
-    + " Target group tg-useast2-oecalc-add-<env>: HTTPS health check on /health every 15 s, 200 expected, 2 checks to healthy, 3 to unhealthy.",
+    + " Target group tg-useast2-oecalc-ecs-add-<env>: HTTPS health check on /health every 15 s, 200 expected, 2 checks to healthy, 3 to unhealthy.",
 )
 node(
     "h_svc",
@@ -854,7 +881,7 @@ node(
     "ecs",
     "add service",
     "desired count 1",
-    "ECS service ecss-useast2-oecalc-add-<env>: keeps one task running, 60 s health check grace period, deployment circuit breaker with rollback. The other four services are configured the same way.",
+    "ECS service ecss-useast2-oecalc-ecs-add-<env>: keeps one task running, 60 s health check grace period, deployment circuit breaker with rollback. The other four services are configured the same way.",
 )
 node("h_old", NS(2), "compute", "ecs-task", "add task", "running revision", svc_detail("add"))
 node(
@@ -882,7 +909,7 @@ node(
     "cw-alarm",
     "Healthy hosts",
     "CloudWatch alarm",
-    "alrm-useast2-oecalc-add-healthy-hosts-<env> (alarms stack), one per service: fewer than 1 healthy target for 3 minutes. Missing data counts as breaching. Each service also has a CPU alarm (above 80 percent for 15 minutes).",
+    "alrm-useast2-oecalc-ecs-add-healthy-hosts-<env> (alarms nested stack), one per service: fewer than 1 healthy target for 3 minutes. Missing data counts as breaching. Each service also has a CPU and a memory alarm (above 80 percent for 15 minutes).",
 )
 node("h_sns", B(5, 0), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
 edge("h_alb_old", "h_alb", "h_old", "call", "GET /health", fromSide="r", toSide="l", labelAt=0.5)
@@ -970,7 +997,7 @@ scene(
         ),
         step(
             "No healthy target for 3 minutes",
-            "If no task becomes healthy, the healthy hosts alarm of that service notifies the alerts topic. Each of the five services has its own alarm, plus a CPU alarm.",
+            "If no task becomes healthy, the healthy hosts alarm of that service notifies the alerts topic. Each of the five services has its own alarm, plus a CPU and a memory alarm.",
             flow=["h_alb_hh", "h_hh_sns"],
             nodes={"h_hh": {"badge": "ALARM", "bk": "bad"}},
             alarm=["h_hh"],
@@ -1003,7 +1030,7 @@ node(
     "eventbridge-scheduler",
     "NAT schedules",
     "08:00 on, 22:00 off",
-    "evs-useast2-oecalc-nat-on-<env> (cron 0 8) and evs-useast2-oecalc-nat-off-<env> (cron 0 22), time zone America/Panama, 2 retries (scheduler stack). Their role may invoke only the scheduler function.",
+    "evs-useast2-oecalc-ecs-nat-on-<env> (cron 0 8) and evs-useast2-oecalc-ecs-nat-off-<env> (cron 0 22), time zone America/Panama, 2 retries then the dead-letter queue (scheduler nested stack). Enabled in dev, disabled in prod (NatScheduleEnabled). Their role may invoke only the scheduler function.",
 )
 node(
     "o_fn",
@@ -1012,7 +1039,7 @@ node(
     "lambda-function",
     "NAT scheduler",
     "Lambda, outside VPC",
-    "fnc-useast2-oecalc-nat-scheduler-<env> (SAM scheduler stack), Python 3.14 from src/scheduler. Action on: create the NAT gateway with the fixed Elastic IP, wait until available, add the private default route. Action off: delete the route, then the gateway. Idempotent; its role may delete only the gateway tagged with its name.",
+    "fnc-useast2-oecalc-ecs-nat-scheduler-<env> (SAM scheduler nested stack), Python 3.14 arm64 from aws/src/scheduler. Action on: create the NAT gateway with the fixed Elastic IP, wait until available, add the private default route. Action off: delete the route, then the gateway. Idempotent; its role may create a gateway only with the mandatory tags and delete only the one tagged with its name.",
 )
 node("o_nat", A(196), "edge", "nat", "NAT gateway", "08:00 to 22:00", T_NAT)
 node(
@@ -1022,7 +1049,7 @@ node(
     "vpc-router",
     "Private route",
     "0.0.0.0/0 to NAT",
-    "rtb-useast2-oecalc-private-<env> (network stack). The template declares no default route: the scheduler function adds and removes it with the NAT gateway. The S3 gateway endpoint route is always there.",
+    "rtb-useast2-oecalc-ecs-private-<env> (network nested stack). The template declares no default route: the scheduler function adds and removes it with the NAT gateway. The S3 gateway endpoint route is always there.",
 )
 node(
     "o_task",
@@ -1040,7 +1067,7 @@ node(
     "secrets-manager",
     "Secrets Manager",
     "two secrets",
-    "The application secret (rotation stack, rotated by the function) and the master secret created by RDS (managed rotation every 3 days, its policy denies reads except to the migrate task, the rotation function and account administrators).",
+    "The application secret (rotation nested stack, rotated by the function) and the master secret created by RDS (managed rotation every 3 days; its policy, in the cluster nested stack, denies reads except to the migrate task role, the rotation function role and the account root).",
 )
 node(
     "o_rot",
@@ -1049,7 +1076,7 @@ node(
     "lambda-function",
     "DB rotation",
     "Lambda, private",
-    "fnc-useast2-oecalc-db-rotation-<env> (SAM rotation stack), Python 3.14 from src/rotation, jobs security group. Alternating users: sets a new password on the inactive user with the master credential, tests a login, then makes it current. Schedule: days 1, 4, 7 and so on of the month, window from 14:00 UTC for 8 hours.",
+    "fnc-useast2-oecalc-ecs-db-rotation-<env> (SAM rotation nested stack), Python 3.14 arm64 from aws/src/rotation, private subnets, jobs security group. Alternating users: sets a new password on the inactive user with the master credential, tests a login, then makes it current. Schedule: days 1, 4, 7 and so on of the month, window from 14:00 UTC for 8 hours.",
 )
 node("o_db", D(548), "data", "rds", "PostgreSQL 17", "RDS instance", T_DB)
 node(
@@ -1059,7 +1086,7 @@ node(
     "eventbridge-rule",
     "Rotation failed",
     "EventBridge rule",
-    "evr-useast2-oecalc-db-rotation-failed-<env> (rotation stack): RotationFailed events of the application or master secret of this environment go to the alerts topic.",
+    "evr-useast2-oecalc-ecs-db-rotation-failed-<env> (rotation nested stack): RotationFailed events of the application or master secret of this environment go to the alerts topic.",
 )
 node(
     "o_alarm",
@@ -1068,7 +1095,7 @@ node(
     "cw-alarm",
     "Error alarms",
     "2 alarms",
-    "alrm-useast2-oecalc-nat-scheduler-errors-<env> and alrm-useast2-oecalc-db-rotation-errors-<env>: any error of the scheduler or the rotation function notifies the alerts topic.",
+    "alrm-useast2-oecalc-ecs-nat-scheduler-errors-<env> and alrm-useast2-oecalc-ecs-db-rotation-errors-<env>: any error of the scheduler or the rotation function notifies the alerts topic.",
 )
 node("o_sns", B(5, 0), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
 node("o_mail", OUT(660), "client", "email-light", "Mailbox", "support email", T_MAIL)
@@ -1129,7 +1156,7 @@ edge(
 )
 scene(
     "6. NAT schedule and rotation",
-    "Two schedules run the environment: the NAT gateway exists only from 08:00 to 22:00 Panama time, and the database credentials rotate every 3 days inside that window.",
+    "Two schedules run the environment: in dev the NAT gateway exists only from 08:00 to 22:00 Panama time (in prod the schedules are disabled and the NAT stays on), and the database credentials rotate every 3 days inside that window.",
     [
         step(
             "08:00: the NAT comes up",
@@ -1155,7 +1182,7 @@ scene(
         ),
         step(
             "The master secret rotates too",
-            "RDS rotates the master password itself every 3 days (managed rotation, no function). Only the migrate task, the rotation function and account administrators may read it.",
+            "RDS rotates the master password itself every 3 days (managed rotation, no function). Only the migrate task, the rotation function and the account root may read it.",
             pulse=["o_sm", "o_db"],
         ),
         step(
@@ -1172,7 +1199,7 @@ scene(
         ),
         step(
             "Night: no way out",
-            "Until 08:00 the private subnets have no internet route: a task that starts cannot pull its image, and a connection that needs a fresh secret fails (no Secrets Manager endpoint, owner-accepted). Running tasks keep their pool.",
+            "Until 08:00 the private subnets of dev have no internet route: a task that starts cannot pull its image, and a connection that needs a fresh secret fails (no interface endpoints, owner-accepted). Running tasks keep their pool, and their logs never block (non-blocking log driver).",
             flow=["!o_task_nat"],
             nodes={"o_task": {"badge": "NO EGRESS", "bk": "warn"}},
         ),
@@ -1191,7 +1218,7 @@ node(
     "git-repository-light",
     "GitHub",
     "deploy.yml",
-    "The reusable deployment, called after CI by deploy-dev.yml (develop) and deploy-prod.yml (main). It runs on a manual run of those workflows; a push runs it only when the repository variable DEPLOY_ON_PUSH is 'true', otherwise a push runs CI only. One job per environment, never two at once. GitHub has no official AWS icon: generic repository icon.",
+    "The reusable deployment, called after CI by deploy-dev.yml (develop) and deploy-prod.yml (main). It runs on a manual run of those workflows; a push runs it only when the repository variable DEPLOY_ON_PUSH is 'true'. Modes: deploy, or review-only and evidence (dev only: change sets are created, checked and deleted, nothing runs). One run per environment at a time (concurrency group shared with Destroy DEV). GitHub has no official AWS icon: generic repository icon.",
 )
 node(
     "g_role",
@@ -1199,17 +1226,17 @@ node(
     "auth",
     "iam-role",
     "Deploy role",
-    "not in repo",
-    "Role named by the GitHub secret ROLE_ARN, assumed with OpenID Connect. It is not created by this repository (docs/technical.md names it github-actions-terraform-<env>-role).",
+    "baseline role",
+    "Deploy role of the account baseline (other repository), named by the GitHub environment secret ROLE_ARN and assumed with OpenID Connect for one hour. The job checks that the account equals the secret AWS_ACCOUNT_ID. Not created by this repository.",
 )
 node(
     "g_iac",
     R(56),
     "ops",
     "cloudformation",
-    "Stacks or units",
-    "CloudFormation or TF",
-    "IAC_TOOL picks the tool: CloudFormation stacks of templates/stacks.json through scripts/cfn_deploy.py (change set guard: no Remove, no replacement except task definitions), or the Terragrunt units of environments/<env>. The owner guard allows only the tool that already owns the environment.",
+    "Two root stacks",
+    "CloudFormation",
+    "stk-useast2-oecalc-ecs-foundation-<env> and stk-useast2-oecalc-ecs-app-<env>, each with nested stacks, deployed by aws/scripts/cfn_deploy.py through change sets that include the nested stacks. The guard refuses any Remove or replacement except a task definition (and the master secret policy when only its ARN parameter changes); a VPC, subnet or security group is never removed or replaced. Prod adds termination protection and stack policies. Terraform in aws/terraform is an offline reference only.",
 )
 node(
     "g_fn",
@@ -1218,7 +1245,7 @@ node(
     "lambda-function",
     "NAT scheduler",
     "action on",
-    'fnc-useast2-oecalc-nat-scheduler-<env>: the pipeline invokes it with {"action":"on"} after phase 1, so the private subnets have egress for the image pulls and the migration.',
+    'fnc-useast2-oecalc-ecs-nat-scheduler-<env>: the deploy script invokes it with {"action":"on"} after the foundation root and waits for the private default route, so the private subnets have egress for the image pulls and the migration.',
 )
 node("g_nat", A(120), "edge", "nat", "NAT gateway", "turned on", T_NAT)
 node(
@@ -1237,7 +1264,7 @@ node(
     "ecs-task",
     "migrate task",
     "one-off, Fargate",
-    "Task definition ecst-useast2-oecalc-migrate-<env> (cluster stack), image migrate-<commit> from the history repository, jobs security group. Applies the SQL files of src/backend/migrations with the master credential, then sets the password of the application user. Log group /oecalc/<env>/ecs/migrate.",
+    "Task definition ecst-useast2-oecalc-ecs-migrate-<env> (cluster nested stack), image migrate-<content hash> from ecr-useast2-oecalc-ecs-migrate-<env>, jobs security group. Applies the SQL files of aws/src/backend/migrations with the master credential, then sets the password of the application user. Log group lg-useast2-oecalc-ecs-migrate-<env>.",
 )
 node("g_db", D(372), "data", "rds", "PostgreSQL 17", "schema migrated", T_DB)
 node(
@@ -1247,7 +1274,7 @@ node(
     "ecs",
     "5 services",
     "new revisions",
-    "add, sub, mul, div and history: phase 2 registers task definitions with the new image tag and ECS replaces the running task, with the circuit breaker armed.",
+    "add, sub, mul, div and history: the app root registers task definitions with the new image tag and ECS replaces the running task, with the circuit breaker armed.",
 )
 node("g_alb", A(500), "edge", "alb", "Load balancer", "smoke test", T_ALB)
 node(
@@ -1257,7 +1284,7 @@ node(
     "ssm-parameter-store",
     "DNS params",
     "SSM parameters",
-    "/oecalc/<env>/api-backends/ecs/dns-name and hosted-zone-id (edge stack): the load balancer that the weighted DNS record of the other repository points to.",
+    "/oecalc/<env>/api-backends/ecs/dns-name and hosted-zone-id (edge nested stack): the load balancer that the weighted alias of shared-resources points to.",
 )
 node(
     "g_ecr",
@@ -1265,8 +1292,8 @@ node(
     "data",
     "ecr",
     "ECR",
-    "6 repositories",
-    "ecr-useast2-oecalc-<svc>-<env> for add, sub, mul, div, history and ingest (registry stack): immutable tags, scan on push, KMS, keep the last 5 images; emptied on delete in dev. The migration image lives in history as migrate-<commit>.",
+    "7 repositories",
+    "ecr-useast2-oecalc-ecs-<name>-<env> for add, sub, mul, div, history, ingest and migrate (registry nested stack): immutable tags, scan on push, KMS, keep the newest images; emptied on delete in dev.",
 )
 edge("g_gh_role", "g_gh", "g_role", "control", "", fromSide="r", toSide="l")
 edge(
@@ -1274,7 +1301,7 @@ edge(
     "g_role",
     "g_iac",
     "control",
-    "phase 1, phase 2",
+    "foundation, app",
     fromSide="t",
     toSide="l",
     fromAt=0.3,
@@ -1407,51 +1434,51 @@ edge(
 edge("g_alb_svc", "g_alb", "g_svc", "call", "", fromSide="r", toSide="l", fromAt=0.143, toAt=0.857)
 scene(
     "7. Release",
-    "A manual run of Deploy DEV (develop) or Deploy PROD (main), or a push when DEPLOY_ON_PUSH is 'true': CI, guards, two phases of infrastructure around the image build and the database migration, then a smoke test.",
+    "A manual run of Deploy DEV (develop) or Deploy PROD (main), or a push when DEPLOY_ON_PUSH is 'true': CI, offline builds, front checks, the foundation root, NAT on, images, the database migration, the app root and a smoke test.",
     [
         step(
             "CI first, then one deploy job",
-            "Deploy DEV or Deploy PROD runs CI, then the reusable deploy.yml in the GitHub environment of the same name: always on a manual run, on a push only when DEPLOY_ON_PUSH is 'true' (today a push runs CI only). prod waits for its reviewers if configured; runs of one environment queue.",
+            "Deploy DEV or Deploy PROD runs CI, then the reusable deploy.yml in the GitHub environment of the same name. It checks the IaC selector, the branch (develop for dev, main for prod) and the mode, then builds both roots with sam build and the seven arm64 images, all before any AWS credential exists.",
             pulse=["g_gh"],
         ),
         step(
-            "Short-lived AWS access and guards",
-            "The job checks IAC_TOOL, the branch (develop for dev, main for prod) and the configuration, assumes the deploy role with OIDC and verifies the account. The owner guard stops if the other IaC tool owns the environment.",
+            "Short-lived AWS access and front checks",
+            "The job assumes the deploy role with OIDC for one hour and verifies the account. Read-only front checks: permissions boundary, certificate ISSUED, Cognito values present, artifacts bucket, names free, no dev start shortly before the NAT off time, and the prod gates.",
             flow=["g_gh_role"],
         ),
         step(
-            "Phase 1: foundation, data, cluster",
-            "security, network, scheduler, registry, storage, database, rotation and cluster, as Terragrunt units or as stacks whose change sets must pass the guard before they run.",
+            "Foundation root",
+            "The script packages the foundation root, creates one change set with its nine nested stacks, passes the guard and executes it (an empty change set is skipped). It then empties and tags the VPC default security group. review-only and evidence stop after the change sets.",
             flow=["g_role_iac"],
         ),
         step(
             "NAT on",
-            "The pipeline invokes the scheduler function with action on, so the private subnets can reach ECR and Secrets Manager whatever the time of day.",
+            "The script invokes the scheduler function with action on and waits until the private route uses an available NAT gateway, so the private subnets can reach ECR and Secrets Manager whatever the time of day.",
             flow=["g_role_fn", "g_fn_nat"],
         ),
         step(
-            "Seven images, one tag",
-            "Seven arm64 images are built from src/backend and pushed with the commit SHA as tag (the migration one as migrate-<sha> in the history repository). A tag that already exists is not pushed again.",
+            "Seven images pushed",
+            "The images built earlier are pushed: the six service images with the commit SHA as tag, the migration image as migrate-<content hash> in its own repository. A tag that already exists is not pushed again (immutable repositories).",
             flow=["g_gh_ecr"],
         ),
         step(
             "The database is migrated",
-            "A one-off Fargate task reads both secrets, applies the SQL migrations with the master credential and sets the application user password. Any exit code other than 0 stops the release before the services change.",
+            "A one-off Fargate task reads both secrets, applies the SQL migrations with the master credential and sets the application user password. Only the exit code and the stop reason are printed; any exit code other than 0 stops the release before the services change.",
             flow=["g_role_mig", "g_mig_sec", "~g_mig_sec", "g_mig_db"],
         ),
         step(
-            "Phase 2: edge and services",
-            "edge, services, ingestion and alarms (CloudFormation also deploys cache before services). The services get new task definition revisions and ECS replaces their tasks, with rollback armed.",
+            "App root",
+            "The app change set gets the masked foundation outputs as typed parameters: edge, services, ingestion and alarms. The services get new task definition revisions and ECS replaces their tasks, with rollback armed. Prod adds termination protection and stack policies.",
             flow=["g_role_svc", "g_svc_db"],
         ),
         step(
             "The load balancer is published",
-            "The edge stack writes the load balancer DNS name and hosted zone id to SSM; the other repository reads them for its weighted record.",
+            "The edge nested stack writes the load balancer DNS name and hosted zone id to SSM; shared-resources reads them for its weighted alias.",
             flow=["g_alb_ssm"],
         ),
         step(
             "Smoke test",
-            "The runner calls the API host name straight at this load balancer (curl --connect-to): POST without a token must get 401 and the preflight 204 or 200 with the allowed origin, within 10 tries.",
+            "The runner calls the API host name straight at this load balancer (curl --connect-to): POST without a token must get 401 and the preflight 204 or 200 with the allowed origin, within 10 tries. In dev a deploy then rehearses the prod nested stack policies.",
             flow=["g_gh_alb", "g_alb_svc", "~g_alb_svc", "~g_gh_alb"],
         ),
     ],

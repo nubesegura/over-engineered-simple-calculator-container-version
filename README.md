@@ -9,10 +9,19 @@ and serves the API.
 
 - Five HTTP services (`calc-add`, `calc-sub`, `calc-mul`, `calc-div`, `history`) behind one internet-facing Application Load
   Balancer. The load balancer verifies the Cognito ID token before a request reaches a service.
+- A read cache of calculation results (ElastiCache for Redis, one node) used by the calculation services.
 - A CSV ingestion job: a file dropped in `incoming/` of the ingestion bucket starts one Fargate task through EventBridge.
 - A PostgreSQL database (Single-AZ, private). Services use a limited application user whose credential rotates every 3 days;
   the master user is only for administration, migrations and the rotation function.
+- A one-off migration task, with its own image repository, that applies the SQL migrations before the application stack is deployed.
 - A NAT gateway that a scheduler removes from 22:00 to 08:00 (Panama time) to save cost.
+
+The infrastructure is deployed with CloudFormation from two root stacks per environment (foundation, then application) by
+GitHub Actions workflows; every change set passes a guard against unexpected replacements. The Terraform tree is an offline
+validated reference without the cache. See [technical documentation](docs/technical.md#delivery) and
+[ADR 0008](docs/adr/0008-two-root-cloudformation-deployment.md).
+
+Diagrams: [layers](docs/architect_layers.png), [components](docs/architect_components.png), [architecture scenarios](docs/architecture-scenarios.html) and [workflows animation](docs/workflows-flow-animation.html).
 
 The API answers on `/api/v1` (shared by every backend) and `/api/ecs/v1` (its own prefix): `POST /<add|sub|mul|div>` and
 `GET /history`. Every method except the CORS preflight needs `Authorization: Bearer <Cognito ID token>`.
@@ -25,9 +34,12 @@ The API answers on `/api/v1` (shared by every backend) and `/api/ecs/v1` (its ow
 | `aws/src/backend/services/<service>/` | Thin entrypoints of the containers; one `aws/src/backend/Dockerfile` with the build argument `SERVICE` |
 | `aws/src/backend/migrations/` | Versioned SQL migrations |
 | `aws/src/scheduler/`, `aws/src/rotation/` | Lambda functions: NAT scheduler and database credential rotation |
-| `aws/terraform/` | Terraform modules and Terragrunt environments (offline reference) |
+| `aws/cloudformation/` | Root templates (`root-foundation.yaml`, `root-app.yaml`), nested templates, stack registry and parameter files per environment |
+| `aws/scripts/` | Deploy, destroy, change set guard, image and smoke test scripts, with their tests |
+| `aws/terraform/` | Terraform modules and Terragrunt environments (offline reference, no cache module) |
+| `.github/workflows/` | CI, security scan, custom rules scan, deploy and destroy workflows |
 | `azure/` | Placeholder for a future Azure port |
-| `scripts/` | Diagram builders and their tests |
+| `scripts/` | Diagram builders, CI helper scripts and their tests |
 | `docs/` | [Functional](docs/functional.md), [technical](docs/technical.md), [architecture](docs/architecture.md) (resource inventory) and [decisions](docs/adr/README.md) |
 
 ## Checks
@@ -40,6 +52,9 @@ mypy
 PYTHONPATH=src lint-imports
 pytest            # PostgreSQL tests run when TEST_DATABASE_URL is set
 ```
+
+Deploy scripts and templates: from `aws/scripts`, `ruff check . && ruff format --check .`, `mypy .` and `pytest`; from the
+repository root `cfn-lint` on the templates.
 
 Terraform reference: `terraform fmt -check -recursive`, `terragrunt hcl fmt --check` (from `aws/terraform/environments/`),
 `terraform validate` per module and `tflint`.

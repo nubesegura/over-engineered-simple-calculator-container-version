@@ -5,7 +5,7 @@
 - Python 3.14, Starlette 1.7 and Uvicorn, psycopg 3 with `psycopg-pool`, boto3, `cryptography`. Versions are pinned in `aws/src/backend/calculator_core/requirements*.txt`.
 - Hexagonal package `aws/src/backend/calculator_core/` (`domain`, `application` use cases and ports, `adapters` inbound and outbound, `config`). The import contracts (`.importlinter`) keep the layers apart.
 - One image definition, `aws/src/backend/Dockerfile`, with the build argument `SERVICE` (`calc-add`, `calc-sub`, `calc-mul`, `calc-div`, `history`, `ingest`, `migrate`); base `python:3.14-slim-trixie` pinned by digest, arm64, non-root user (10001), code read-only with `/tmp` as the only writable volume.
-- Infrastructure: CloudFormation root and nested stacks (deployed) and a Terraform and Terragrunt reference in `aws/terraform/` (checked offline; `modules/`, `environments/` with `common/`, `dev/` and `prod/`). Region `us-east-2`, one AWS account per environment. The resource inventory is in [architecture.md](architecture.md).
+- Infrastructure: CloudFormation, two root stacks with nested stacks, in `aws/cloudformation/` (deployed; [ADR 0008](adr/0008-two-root-cloudformation-deployment.md)), and a Terraform and Terragrunt reference in `aws/terraform/` (`modules/`, `environments/` with `common/`, `dev/` and `prod/`; checked offline, no cache module, never applied; [ADR 0009](adr/0009-terraform-offline-reference.md)). `azure/` is a placeholder. Region `us-east-2`, one AWS account per environment. The resource inventory is in [architecture.md](architecture.md).
 
 Decisions: [adr/](adr/README.md).
 
@@ -27,15 +27,48 @@ The ALB listens on 443 (policy `ELBSecurityPolicy-TLS13-1-2-2021-06`, certificat
 
 The load balancer security group needs egress TCP 443 (rule `alb_jwks`) to download the JWKS; without it the rule returns a 500 produced by the load balancer (`JWKSRequestTimeout`). See [ADR 0002](adr/0002-token-validation-at-the-load-balancer.md).
 
-In `prod` the shared regional WAF ACL (`WAF_ACL_ARN`) is associated. The edge unit publishes `/oecalc/<env>/api-backends/ecs/dns-name` and `/oecalc/<env>/api-backends/ecs/hosted-zone-id` for shared-resources.
+In `prod` the shared regional WAF ACL (`WAF_ACL_ARN`) is associated. The edge nested stack publishes `/oecalc/<env>/api-backends/ecs/dns-name` and `/oecalc/<env>/api-backends/ecs/hosted-zone-id` for shared-resources.
 
 ## Network and the NAT schedule
 
-Two public and two private subnets, an S3 gateway endpoint and one NAT gateway in AZ a. The `scheduler` unit holds an EventBridge Scheduler pair (`cron(0 22 * * ? *)` off, `cron(0 8 * * ? *)` on, `America/Panama`) that invokes a Lambda (`aws/src/scheduler/`) which creates or deletes the NAT gateway and the private default route, idempotently; the Elastic IP stays. The deployment tooling invokes it at create (NAT on) and at delete (NAT off), so the infrastructure definition never owns the NAT. The deployment also invokes it with `{"action":"on"}` before building and pushing images. Errors raise an alarm. See [ADR 0003](adr/0003-scheduled-nat-gateway.md).
+Two public and two private subnets, an S3 gateway endpoint and one NAT gateway in AZ a. The scheduler nested stack holds an EventBridge Scheduler pair (`cron(0 22 * * ? *)` off, `cron(0 8 * * ? *)` on, `America/Panama`) that invokes a Lambda (`aws/src/scheduler/`) which creates or deletes the NAT gateway and the private default route, idempotently; the Elastic IP stays. The deployment tooling invokes it at create (NAT on) and at delete (NAT off), so the infrastructure definition never owns the NAT. The deploy script also switches the NAT on before it pushes the images. The schedules are enabled in `dev` and disabled in `prod` (parameter `NatScheduleEnabled`). The dev environment is deployed for a limited window (up to 36 hours) and then destroyed, and the deploy refuses to start within 75 minutes before the nightly NAT off time. Errors raise an alarm. See [ADR 0003](adr/0003-scheduled-nat-gateway.md).
+
+## Cache
+
+The calculation use case reads a result cache before computing: key `calc:global:<operation>:<a>:<b>` (operands normalized, so `2.0` and `2` share a key), TTL 3600 seconds, written only on a miss. The adapter (`adapters/outbound/redis_cache.py`) is built when `REDIS_HOST` is set (`REDIS_PORT`, default 6379, and `REDIS_TLS`, default true); without it an in-memory cache is used. The calculation is always saved to the database, hit or not. The cache holds derived data only. Infrastructure: one `cache.t4g.micro` Redis OSS node in the private subnets (`CacheStack` of the foundation root), encrypted at rest and in transit, reachable on 6379 only from the services security group. The services receive `REDIS_HOST` and `REDIS_PORT` from the foundation outputs.
+
+## Migration task and images
+
+Seven images come from one Dockerfile: `calc-add`, `calc-sub`, `calc-mul`, `calc-div`, `history`, `ingest` (tag = commit SHA) and `migrate` (tag `migrate-<content hash>` of the SQL files, the runner and the Dockerfile). Each has its own ECR repository (`RegistryStack`), immutable tags and a lifecycle policy; the migration image goes to its own repository so a change confined to the application leaves the foundation change set empty. The migration task definition belongs to the foundation root (`ClusterStack`); the deploy script runs it once per deploy after the images are pushed and stops on a non-zero exit code. The role migration creates the `calc_app` user without a password and the migrate task then sets its password from the application secret, so the first credential exists before the services start; afterwards the rotation function manages it.
 
 ## Delivery
 
-The foundation root stack is deployed first, then the images are built and pushed (tagged with the commit), the migrate task runs, and the application root stack follows. The NAT gateway is switched on before the images are pushed. Access to AWS is by OIDC with the deploy role of the environment. The pipeline definitions are described in the delivery documentation once they are published.
+Workflows in `.github/workflows/`:
+
+| Workflow | Trigger | Purpose |
+|---|---|---|
+| `ci.yml` | pull requests to `develop` and `main`; called by the deploy workflows | Jobs `governance` (no sensitive or ignored tracked files, architecture document present), `actionlint`, `docs` (ruff and pytest of the diagram builders), `aws-ci`, `azure-ci` |
+| `aws-ci.yml` | called by `ci.yml` | `python-backend` (ruff, mypy strict, import linter, pytest with coverage of at least 85 % against PostgreSQL 17), `python-lambdas`, `iac` (Terraform format, tags, state, validate, tflint), `cloudformation` (cfn-lint, SAM validate, Checkov informational, parameter tags), `identifiers` (no account ids or account ARNs in versioned files), `scripts` (ruff, mypy, pytest of `aws/scripts` and the templates) |
+| `azure-ci.yml` | called by `ci.yml` | Checks that the placeholder folder exists |
+| `security-scan.yml` | pull requests and pushes to `develop` and `main`, weekly, manual | Drift of the shared scan files against the template, pip-audit, Snyk when configured, gitleaks, Dependabot coverage |
+| `custom-rules-scan.yml` | pushes and pull requests to `develop` and `main` | Organization custom Checkov rules, pinned commit, controls of the target environment (`develop` is dev, `main` is prod); only these rules block |
+| `deploy-dev.yml`, `deploy-prod.yml` | push to `develop` / `main` (only when the repository variable `DEPLOY_ON_PUSH` is `true`) or manual | Run `ci.yml`, then the reusable `deploy.yml` with the GitHub environment of the same name |
+| `deploy.yml` | called | Build, front checks, deploy, smoke test |
+| `destroy-dev.yml` | manual, from `develop` | Plan or destroy dev |
+
+`deploy.yml` assumes the deploy role of the environment through OIDC and runs the scripts in `aws/scripts/` in this order: `cfn_build.py` (SAM build), `images.py build` (arm64 images, no AWS call), front checks (`front_checks.py`: account, permissions boundary, issued certificate, Cognito values present, names free, the start-time window of dev, prod gates), then `cfn_deploy.py deploy`:
+
+1. Package (`cfn_package.py`, nested templates verified by SHA-256 against what was uploaded) and create the foundation change set; guard; execute (skipped when empty).
+2. Lock the default security group of the VPC.
+3. Read the foundation outputs, mask them, switch the NAT on, push the images (`images.py push`), run the migration task.
+4. Create the app change set with the foundation outputs as typed parameters; guard; execute.
+5. Prod only: termination protection and stack policies on both roots and selected nested stacks.
+
+Then `smoke_test.py` checks, through the load balancer and without depending on public DNS, that a request without a token answers 401 and that a preflight carries the CORS header. Modes `review-only` and `evidence` stop after the change sets. Scripts print no identifiers: values read from AWS are masked before any line is written.
+
+`destroy-dev.yml` runs `cfn_destroy.py` (order in [ADR 0008](adr/0008-two-root-cloudformation-deployment.md)) and then `post_destroy_check.py`, which looks for NAT gateways, Elastic IPs and any tagged resource that remains.
+
+Configuration of each GitHub environment (`dev`, `prod`): secrets `ROLE_ARN`, `AWS_ACCOUNT_ID`, `SUPPORT_EMAIL`; variables `AWS_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID`. Repository variables: `DEPLOY_ON_PUSH`, `RUN_CI_ON_GITHUB`. Values per environment are in `aws/cloudformation/parameters/<env>-us-east-2.json`.
 
 ## Logs of the operation
 
@@ -55,11 +88,7 @@ Never logged: request headers, the `Authorization` value and tokens (a test with
 
 ## Local checks
 
-From `aws/src/backend/calculator_core`: `ruff check . && ruff format --check .`, `mypy`, `PYTHONPATH=src lint-imports`, `pytest` (PostgreSQL tests run when `TEST_DATABASE_URL` is set). Terraform reference (from `aws/terraform/`): `terraform fmt -check -recursive`, `terragrunt hcl fmt --check`, `terraform validate` per module.
-
-## Accepted design choices
-
-Single-AZ database, no AWS Backup plan, no RDS Proxy, tokens verified only at the load balancer, no administrator access path to the database, no Secrets Manager endpoint (a night rotation may leave new connections failing until the NAT returns), S3 server access logging and Macie not enabled.
+From `aws/src/backend/calculator_core`: `ruff check . && ruff format --check .`, `mypy`, `PYTHONPATH=src lint-imports`, `pytest` (PostgreSQL tests run when `TEST_DATABASE_URL` is set). Deploy scripts and templates (from `aws/scripts`): `ruff check . && ruff format --check .`, `mypy .`, `pytest`. Templates (from the repository root): `cfn-lint` and `sam validate --lint`. Terraform reference (from `aws/terraform/`): `terraform fmt -check -recursive`, `terragrunt hcl fmt --check`, `terraform validate` per module.
 
 ## Operational lessons
 

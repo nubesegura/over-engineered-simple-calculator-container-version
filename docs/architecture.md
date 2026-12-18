@@ -1,5 +1,21 @@
 # Architecture
 
+Diagrams: [layers](architect_layers.png) (logical layers) and [components](architect_components.png) (AWS components); interactive pages: [architecture scenarios](architecture-scenarios.html) and [workflows animation](workflows-flow-animation.html).
+
+## Contracts with the other repositories
+
+| Contract | Value | Owner |
+|---|---|---|
+| Backend name | `ecs`; API prefixes `/api/v1` (shared) and `/api/ecs/v1` (own) | this repository |
+| Load balancer target | SSM `/oecalc/<env>/api-backends/ecs/dns-name` and `/oecalc/<env>/api-backends/ecs/hosted-zone-id` | published here, read by shared-resources |
+| API certificate | SSM `/oecalc/<env>/api-certificate-arn` (a certificate in `ISSUED` state is checked before every deploy) | shared-resources, read here |
+| API host name and traffic weight | variable `API_WEIGHT_ECS` (and the weights of the other backends) | shared-resources |
+| DNS records (weighted aliases) | built from the two SSM names above | DNS repository |
+| Cognito user pool and app client | `COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID` (environment variables of the deploy workflow) | web page project |
+| Artifacts bucket, permissions boundary, deploy role, OIDC provider, regional web ACL | account baseline and add-ons | account owners |
+
+See [ADR 0006](adr/0006-route-53-weights-owned-by-shared-resources.md).
+
 ## Resource inventory
 
 Naming convention: `<acronym>-useast2-oecalc-ecs[-<descriptor>]-<env>` (log groups use `lg`; Lambda log groups keep `/aws/lambda/<function>`), where `useast2` is the Region without dashes, `oecalc` the context, `ecs` the backend segment and `<env>` is `dev` or `prod`. The SSM contract names keep their fixed form. Account-dependent values use placeholders (`<account-id>`). Every stack and taggable resource carries the five mandatory tags (`team-owner`, `project-name`, `app-name`, `repo-name`, `env-type`) from `aws/cloudformation/parameters/<env>-us-east-2.json`. Every IAM role carries the baseline permissions boundary `iamp-useast2-baseline-boundary-org` (parameter `PermissionsBoundaryName`).
@@ -39,7 +55,7 @@ Templates: `aws/cloudformation/templates/` (environment-agnostic, no `Fn::ForEac
 | rotation | `RotationFunction`, `FunctionRole`, `FunctionLogGroup`, `SecretsManagerPermission`, `ErrorsAlarm`, `RotationFailedRule` | `AWS::Serverless::Function` (python3.14, arm64, private subnets), `AWS::IAM::Role`, `AWS::Logs::LogGroup`, `AWS::Lambda::Permission`, `AWS::CloudWatch::Alarm`, `AWS::Events::Rule` | `fnc-useast2-oecalc-ecs-db-rotation-<env>`, `iamr-useast2-oecalc-ecs-db-rotation-fnc-<env>`, `alrm-useast2-oecalc-ecs-db-rotation-errors-<env>`, `evr-useast2-oecalc-ecs-db-rotation-failed-<env>` | Rotation of the application secret; runs in the private subnets with the jobs security group | dev, prod |
 | cluster | `Cluster` | `AWS::ECS::Cluster` | `ecsc-useast2-oecalc-ecs-<env>` | Fargate cluster | Container Insights prod only |
 | cluster | `MigrateTaskDefinition`, `MigrateExecRole`, `MigrateTaskRole`, `MigrateLogGroup`, `MasterSecretPolicy` | `AWS::ECS::TaskDefinition`, `AWS::IAM::Role` (2), `AWS::Logs::LogGroup`, `AWS::SecretsManager::ResourcePolicy` | `ecst-useast2-oecalc-ecs-migrate-<env>`, `iamr-useast2-oecalc-ecs-migrate-{exec,task}-<env>`, `lg-useast2-oecalc-ecs-migrate-<env>` | One-off schema migration run by the deploy flow before the app stack (reads the master and application secrets); image tag `migrate-<content hash>` | dev, prod |
-| cache | `SubnetGroup`, `CacheSecurityGroup`, `SvcToCacheEgress`, `ReplicationGroup` | `AWS::ElastiCache::SubnetGroup`, `AWS::EC2::SecurityGroup`, `SecurityGroupEgress`, `AWS::ElastiCache::ReplicationGroup` | `csng-useast2-oecalc-ecs-<env>`, `sgp-useast2-oecalc-ecs-cache-<env>`, `ecc-useast2-oecalc-ecs-<env>` | Redis OSS 7.1, one `cache.t4g.micro` node, encryption at rest and in transit; 6379 from the services group only | dev, prod |
+| cache | `SubnetGroup`, `CacheSecurityGroup`, `SvcToCacheEgress`, `ReplicationGroup` | `AWS::ElastiCache::SubnetGroup`, `AWS::EC2::SecurityGroup`, `SecurityGroupEgress`, `AWS::ElastiCache::ReplicationGroup` | `csng-useast2-oecalc-ecs-<env>`, `sgp-useast2-oecalc-ecs-cache-<env>`, `ecc-useast2-oecalc-ecs-<env>` | Read cache of calculation results (derived data only); Redis OSS, one `cache.t4g.micro` node, no automatic failover, encryption at rest and in transit; 6379 from the services group only | dev, prod |
 
 ### App root
 
@@ -54,7 +70,7 @@ Templates: `aws/cloudformation/templates/` (environment-agnostic, no `Fn::ForEac
 | services | per service (5: add, sub, mul, div, history): `LogGroup<Svc>`, `ExecRole<Svc>`, `TaskRole<Svc>`, `TaskDefinition<Svc>`, `Service<Svc>` | `AWS::Logs::LogGroup`, `AWS::IAM::Role` (2), `AWS::ECS::TaskDefinition`, `AWS::ECS::Service` | `lg-useast2-oecalc-ecs-<svc>-<env>`, `iamr-useast2-oecalc-ecs-<svc>-{exec,task}-<env>`, `ecst-useast2-oecalc-ecs-<svc>-<env>`, `ecss-useast2-oecalc-ecs-<svc>-<env>` | Fargate ARM64, 0.25 vCPU / 0.5 GB, desired 1, private subnets without public IP, read-only root filesystem, non-root, `awslogs` in non-blocking mode, circuit breaker with rollback; image tag = commit SHA | logs 14 d dev, 90 d prod |
 | ingestion | `LogGroup`, `ExecRole`, `TaskRole`, `TaskDefinition`, `EventsRole` | `AWS::Logs::LogGroup`, `AWS::IAM::Role` (3), `AWS::ECS::TaskDefinition` | `lg-useast2-oecalc-ecs-ingest-<env>`, `iamr-useast2-oecalc-ecs-ingest-{exec,task,events}-<env>`, `ecst-useast2-oecalc-ecs-ingest-<env>` | CSV ingest task | dev, prod |
 | ingestion | `IngestRule`, `TaskFailedRule` | `AWS::Events::Rule` | `evr-useast2-oecalc-ecs-ingest-<env>`, `evr-useast2-oecalc-ecs-task-failed-<env>` | `incoming/*.csv` to RunTask (retry, DLQ, propagated tags); stopped tasks with a non-zero exit to the alerts topic | dev, prod |
-| alarms | about 16 alarms | `AWS::CloudWatch::Alarm` | `alrm-useast2-oecalc-ecs-<svc>-{cpu,healthy-hosts}-<env>`, `alrm-useast2-oecalc-ecs-{alb-5xx,target-5xx,db-free-storage,db-connections,db-cpu,ingest-failed-invocations}-<env>` | Alarms to the alerts topic | dev, prod |
+| alarms | 21 alarms | `AWS::CloudWatch::Alarm` | `alrm-useast2-oecalc-ecs-<svc>-{cpu,memory,healthy-hosts}-<env>`, `alrm-useast2-oecalc-ecs-{alb-5xx,target-5xx,db-free-storage,db-connections,db-cpu,ingest-failed-invocations}-<env>` | Alarms to the alerts topic | dev, prod |
 
 ### Values between the two root stacks
 
@@ -71,6 +87,10 @@ The foundation root publishes outputs; the deploy script reads them after the fo
 | `RedisEndpointAddress`, `RedisPort` | `String` / `Number` | services |
 | `IngestBucketName`, `IngestBucketArn` | `String` | ingestion |
 | `MigrateTaskDefinitionArn`, `NatSchedulerFunctionName`, `DefaultSecurityGroupId` | - | deploy script only |
+
+### Terraform reference
+
+`aws/terraform/` holds modules and Terragrunt environments for the same infrastructure except the cache: it has no cache module (the ElastiCache replication group, its subnet group and its security group exist only in CloudFormation). It is an offline reference, checked by format, validate and lint and never applied. See [ADR 0009](adr/0009-terraform-offline-reference.md).
 
 ### Not created by this repository
 
