@@ -86,8 +86,12 @@ jobs:
           echo "$RUNNER_TEMP/scripts-venv/bin" >> "$GITHUB_PATH"
 
       # Branch, configuration (names only), OIDC (one hour), account check and the read-only front checks.
+      # The Cognito values reach front_checks.py through env: only (same as deploy.yml); no prod variables for dev.
       - name: Front checks
         uses: ./.github/actions/front-checks
+        env:
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
         with:
           environment: dev
           role-arn: ${{ secrets.ROLE_ARN }}
