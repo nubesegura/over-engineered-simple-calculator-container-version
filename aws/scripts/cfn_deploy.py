@@ -60,6 +60,7 @@ from iac_common import (
     Sleep,
     append_lines,
     aws_error,
+    aws_error_detail,
     default_runner,
     environment_entry,
     error_code,
@@ -598,13 +599,28 @@ def _same_json(left: str, right: str, label: str) -> bool:
         raise ScriptError(f"the stack policy of {label} is not valid JSON") from exc
 
 
-def _apply_policy(cfn: Any, stack: str, policy: str, label: str) -> None:
+def _twin_in_dev(policy: str) -> str:
+    """The policy body with every `*Prod` logical id renamed to its `*Dev` twin (same shape, same actions)."""
+    try:
+        body = json.loads(policy)
+        for statement in body["Statement"]:
+            for key in ("Resource", "NotResource"):
+                if key in statement:
+                    values = [statement[key]] if isinstance(statement[key], str) else statement[key]
+                    renamed = [re.sub(r"(?<=LogicalResourceId/)(\w+)Prod$", r"\1Dev", value) for value in values]
+                    statement[key] = renamed[0] if isinstance(statement[key], str) else renamed
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ScriptError("a stack policy file is not a valid policy document") from exc
+    return json.dumps(body, indent=2)
+
+
+def _apply_policy(cfn: Any, stack: str, policy: str, label: str, masker: Masker) -> None:
     """SetStackPolicy, then GetStackPolicy and compare; `label` (never the stack id) names the stack."""
     try:
         cfn.set_stack_policy(StackName=stack, StackPolicyBody=policy)
         applied = cfn.get_stack_policy(StackName=stack).get("StackPolicyBody", "")
     except (ClientError, BotoCoreError) as exc:
-        raise ScriptError(f"cannot set the stack policy of {label}: {aws_error(exc)}") from exc
+        raise ScriptError(f"cannot set the stack policy of {label}: {aws_error_detail(exc, masker.scrub)}") from exc
     if not applied or not _same_json(applied, policy, label):
         raise ScriptError(f"the stack policy of {label} read back differs from the versioned one")
 
@@ -643,11 +659,11 @@ def harden_prod(cfn: Any, root: _Root, registry: Mapping[str, Any], aws_root: Pa
             raise ScriptError("termination protection is not on after it was set")
     except (ClientError, BotoCoreError) as exc:
         raise ScriptError(f"cannot protect the {root.kind} stack: {aws_error(exc)}") from exc
-    _apply_policy(cfn, root.stack_name, policies[ROOT_POLICY_KEY], f"the {root.kind} root stack")
+    _apply_policy(cfn, root.stack_name, policies[ROOT_POLICY_KEY], f"the {root.kind} root stack", masker)
     nested = [logical for logical in files if logical != ROOT_POLICY_KEY]
     ids = _nested_stack_ids(cfn, root.stack_name, nested, masker)
     for logical in nested:
-        _apply_policy(cfn, ids[logical], policies[logical], logical)
+        _apply_policy(cfn, ids[logical], policies[logical], logical, masker)
     return [
         f"{root.kind}: termination protection on, stack policy attached to the root and "
         f"{', '.join(nested) or 'no nested stack'}"
@@ -662,7 +678,7 @@ def check_nested_policy(
     masker: Masker | None = None,
     aws_root: Path = AWS_ROOT,
 ) -> list[str]:
-    """Dev rehearsal of the prod nested policies of both roots: set them, read them back, restore allow-all.
+    """Dev rehearsal of the prod nested policies (`*Prod` ids renamed `*Dev`): set, read back, restore allow-all.
 
     The only write is SetStackPolicy on the dev nested stacks; allow-all is restored even when a policy is
     refused or differs, so dev stays destroyable.
@@ -682,17 +698,17 @@ def check_nested_policy(
         if stack_status(cfn, root.stack_name) is None:
             raise ScriptError(f"the {kind} stack not found: deploy dev first")
         ids = _nested_stack_ids(cfn, root.stack_name, nested, hide)
-        targets += [(logical, ids[logical], _read_policy(aws_root, files[logical])) for logical in nested]
+        targets += [(logical, ids[logical], _twin_in_dev(_read_policy(aws_root, files[logical]))) for logical in nested]
     cfn = factory("cloudformation", str(environment_entry(registry, env)["region"]))
     for label, stack_id, policy in targets:
         try:
-            _apply_policy(cfn, stack_id, policy, label)
+            _apply_policy(cfn, stack_id, policy, label, hide)
             lines.append(f"{label}: prod policy set and read back")
         except ScriptError as exc:
             failure = failure or exc
     for label, stack_id, _ in targets:
         try:
-            _apply_policy(cfn, stack_id, ALLOW_ALL_POLICY, label)
+            _apply_policy(cfn, stack_id, ALLOW_ALL_POLICY, label, hide)
             lines.append(f"{label}: allow-all restored")
         except ScriptError as exc:
             failure = failure or exc

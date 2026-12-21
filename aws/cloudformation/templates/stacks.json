@@ -87,14 +87,14 @@
   "prodStackPolicies": {
     "foundation": {
       "root": "stack-policy-foundation-prod.json",
-      "SecurityStack": "stack-policy-foundation-prod.json",
-      "StorageStack": "stack-policy-foundation-prod.json",
-      "DatabaseStack": "stack-policy-foundation-prod.json",
-      "RotationStack": "stack-policy-foundation-prod.json"
+      "SecurityStack": "stack-policy-security-prod.json",
+      "StorageStack": "stack-policy-storage-prod.json",
+      "DatabaseStack": "stack-policy-database-prod.json",
+      "RotationStack": "stack-policy-rotation-prod.json"
     },
     "app": {
       "root": "stack-policy-app-prod.json",
-      "EdgeStack": "stack-policy-app-prod.json"
+      "EdgeStack": "stack-policy-edge-prod.json"
     }
   }
 }

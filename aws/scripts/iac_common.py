@@ -100,6 +100,12 @@ def aws_error(exc: ClientError | BotoCoreError) -> str:
     return type(exc).__name__
 
 
+def aws_error_detail(exc: ClientError | BotoCoreError, scrub: Callable[[str], str] = str) -> str:
+    """The code and the message of an AWS error, with known values, ARNs and account ids hidden."""
+    message = str(exc.response.get("Error", {}).get("Message", "")) if isinstance(exc, ClientError) else str(exc)
+    return f"{aws_error(exc)}: {redact(scrub(message))}" if message else aws_error(exc)
+
+
 def read_json_object(path: Path, what: str) -> dict[str, Any]:
     """A JSON file that must hold an object; the error names the file, not its content."""
     try:

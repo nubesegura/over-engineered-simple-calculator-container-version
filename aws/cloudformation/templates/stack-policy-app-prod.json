@@ -11,8 +11,7 @@
       "Action": "Update:Replace",
       "Principal": "*",
       "Resource": [
-        "LogicalResourceId/EdgeStack",
-        "LogicalResourceId/LoadBalancer"
+        "LogicalResourceId/EdgeStack"
       ]
     }
   ]

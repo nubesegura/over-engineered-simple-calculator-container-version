@@ -91,6 +91,8 @@ FOUNDATION_PROTECTED = (
     "AppSecretProd",
 )
 APP_PROTECTED = ("EdgeStack", "LoadBalancer")
+BOTH_ACTIONS = ("Update:Replace", "Update:Delete")
+REPLACE_ONLY = ("Update:Replace",)
 SERVICES = ("add", "sub", "mul", "div", "history")
 USAGE_SERVICES = ("rds", "secretsmanager", "s3", "ecr", "sns", "sqs")
 PRODUCER_SERVICES = ("cloudwatch.amazonaws.com", "events.amazonaws.com", "scheduler.amazonaws.com")
@@ -1024,15 +1026,39 @@ def test_nested_stack_policies_planted(cfn_load: Loader, app_root: Template) -> 
     assert nested_policy_violations(bad) == ["EdgeStack: UpdateReplacePolicy is not Delete"]
 
 
+POLICY_PROTECTED = {
+    ("foundation", "root"): (("SecurityStack", "StorageStack", "DatabaseStack", "RotationStack"), BOTH_ACTIONS),
+    ("foundation", "SecurityStack"): (("KeyProd", "KeyAliasProd"), BOTH_ACTIONS),
+    ("foundation", "StorageStack"): (("IngestBucketProd",), BOTH_ACTIONS),
+    ("foundation", "DatabaseStack"): (("DbInstanceProd",), BOTH_ACTIONS),
+    ("foundation", "RotationStack"): (("AppSecretProd",), BOTH_ACTIONS),
+    ("app", "root"): (("EdgeStack",), REPLACE_ONLY),
+    ("app", "EdgeStack"): (("LoadBalancer",), REPLACE_ONLY),
+}
+
+
 def test_prod_stack_policies_on_tree(
     templates_dir: Path, stacks: dict[str, Any], all_templates: dict[str, Template]
 ) -> None:
-    foundation = _json(templates_dir / "stack-policy-foundation-prod.json")
-    app = _json(templates_dir / "stack-policy-app-prod.json")
-    assert stack_policy_violations(foundation, FOUNDATION_PROTECTED) == []
-    assert stack_policy_violations(app, APP_PROTECTED, ("Update:Replace",)) == []
     assert policy_target_violations(stacks, all_templates, "foundation", FOUNDATION_PROTECTED) == []
     assert policy_target_violations(stacks, all_templates, "app", APP_PROTECTED) == []
+    for root_name, files in stacks["prodStackPolicies"].items():
+        spec = stacks["roots"][root_name]
+        by_logical = {entry["logicalId"]: entry["template"] for entry in spec["nestedStacks"]}
+        assert len(set(files.values())) == len(files)  # every stack has its own file
+        for logical, name in files.items():
+            policy = _json(templates_dir / name)
+            protected, actions = POLICY_PROTECTED[(root_name, logical)]
+            assert stack_policy_violations(policy, protected, actions) == []
+            template = spec["template"] if logical == "root" else by_logical[logical]
+            defined = all_templates[Path(template).stem].get("Resources") or {}
+            named = {
+                str(r).removeprefix("LogicalResourceId/")
+                for s in _statements(policy)
+                for r in _as_list(s.get("Resource"))
+                if r != "*"
+            }
+            assert named <= set(defined), f"{name} names ids its stack does not define"
 
 
 def test_stack_policy_planted(controls: Path) -> None:

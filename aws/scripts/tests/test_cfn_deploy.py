@@ -559,9 +559,11 @@ def test_prod_applies_termination_protection_and_the_listed_policies_to_roots_an
     app_policy = json.loads((templates / "stack-policy-app-prod.json").read_text())
     foundation_policy = json.loads((templates / "stack-policy-foundation-prod.json").read_text())
     assert json.loads(world.cfn.policies[world.app]) == app_policy
-    assert json.loads(world.cfn.policies["nested-app-EdgeStack"]) == app_policy
+    edge_policy = json.loads((templates / "stack-policy-edge-prod.json").read_text())
+    assert json.loads(world.cfn.policies["nested-app-EdgeStack"]) == edge_policy
     assert json.loads(world.cfn.policies[world.foundation]) == foundation_policy
-    assert json.loads(world.cfn.policies["nested-foundation-DatabaseStack"]) == foundation_policy
+    database_policy = json.loads((templates / "stack-policy-database-prod.json").read_text())
+    assert json.loads(world.cfn.policies["nested-foundation-DatabaseStack"]) == database_policy
     assert world.cfn.termination == {world.foundation: True, world.app: True}
     assert world.events[-1] == "policy:app-EdgeStack"
 
@@ -596,6 +598,37 @@ def test_the_rehearsal_sets_every_listed_nested_policy_reads_it_back_and_restore
     assert all(json.loads(body) == json.loads(cfn_deploy.ALLOW_ALL_POLICY) for body in world.cfn.policies.values())
     assert len(world.cfn.policies) == 5
     assert "nested-app-EdgeStack" in world.cfn.policies
+
+
+def test_the_rehearsal_sends_the_dev_twin_of_every_prod_logical_id(world: World, aws_tree: Path) -> None:
+    world.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+    sent: list[str] = []
+    original = world.cfn.set_stack_policy
+
+    def record(**kwargs: Any) -> dict[str, Any]:
+        sent.append(kwargs["StackPolicyBody"])
+        return original(**kwargs)
+
+    world.cfn.set_stack_policy = record  # type: ignore[method-assign]
+    rehearse(world, aws_tree)
+    prod_ids = [i for body in sent for i in re.findall(r"LogicalResourceId/(\w+Prod)\b", body)]
+    assert prod_ids == []
+    assert any(re.search(r"LogicalResourceId/\w+Dev\b", body) for body in sent)
+
+
+def test_a_refused_policy_shows_the_code_and_the_masked_message(world: World, aws_tree: Path) -> None:
+    world.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+
+    def refuse(**kwargs: Any) -> None:
+        raise client_error(
+            "ValidationError", f"No updates for arn:aws:cloudformation:us-east-2:{FAKE_ACCOUNT}:stack/x/1"
+        )
+
+    world.cfn.set_stack_policy = refuse  # type: ignore[assignment,method-assign]
+    with pytest.raises(ScriptError, match="ValidationError: No updates for") as raised:
+        rehearse(world, aws_tree)
+    assert FAKE_ACCOUNT not in str(raised.value)
+    assert "arn:aws" not in str(raised.value)
 
 
 def test_the_rehearsal_restores_allow_all_even_when_one_policy_is_refused(world: World, aws_tree: Path) -> None:
