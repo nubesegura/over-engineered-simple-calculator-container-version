@@ -1,6 +1,6 @@
 # Functional documentation
 
-The container version of the calculator is a backend that implements the shared API contract. The web page calls the API host name of its environment with the Cognito ID token; which backend answers is decided only by the Route 53 weights kept in the shared-resources repository. The history of this backend starts empty.
+The container version of the calculator is a backend that implements the shared API contract. The web page calls the API host name of its environment with the Cognito ID token; which backend answers is decided only by the Route 53 weights kept in the shared-resources repository. The history of this backend starts empty. At the time of writing this backend is not running: `dev` was destroyed on 2026-12-21 and `prod` was never deployed, so the weights send all traffic to `sls`.
 
 ## API
 

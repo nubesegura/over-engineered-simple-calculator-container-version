@@ -5,9 +5,13 @@
 - Python 3.14, Starlette 1.7 and Uvicorn, psycopg 3 with `psycopg-pool`, boto3, `cryptography`. Versions are pinned in `aws/src/backend/calculator_core/requirements*.txt`.
 - Hexagonal package `aws/src/backend/calculator_core/` (`domain`, `application` use cases and ports, `adapters` inbound and outbound, `config`). The import contracts (`.importlinter`) keep the layers apart.
 - One image definition, `aws/src/backend/Dockerfile`, with the build argument `SERVICE` (`calc-add`, `calc-sub`, `calc-mul`, `calc-div`, `history`, `ingest`, `migrate`); base `python:3.14-slim-trixie` pinned by digest, arm64, non-root user (10001), code read-only with `/tmp` as the only writable volume.
-- Infrastructure: CloudFormation, two root stacks with nested stacks, in `aws/cloudformation/` (deployed; [ADR 0008](adr/0008-two-root-cloudformation-deployment.md)), and a Terraform and Terragrunt reference in `aws/terraform/` (`modules/`, `environments/` with `common/`, `dev/` and `prod/`; checked offline, no cache module, never applied; [ADR 0009](adr/0009-terraform-offline-reference.md)). `azure/` is a placeholder. Region `us-east-2`, one AWS account per environment. The resource inventory is in [architecture.md](architecture.md).
+- Infrastructure: CloudFormation, two root stacks with nested stacks, in `aws/cloudformation/` (deployed to `dev` once and destroyed on 2026-12-21, never to `prod`; [ADR 0008](adr/0008-two-root-cloudformation-deployment.md)), and a Terraform and Terragrunt reference in `aws/terraform/` (`modules/`, `environments/` with `common/`, `dev/` and `prod/`; checked offline, no cache module, never applied; [ADR 0009](adr/0009-terraform-offline-reference.md)). `azure/` is a placeholder. Region `us-east-2`, one AWS account per environment. The resource inventory is in [architecture.md](architecture.md).
 
 Decisions: [adr/](adr/README.md).
+
+## Deployment status
+
+`dev` was deployed on 2026-12-17, verified (including an authenticated request and the destroy flow) and destroyed on 2026-12-21; the `dev` API host name now answers from the `sls` backend because the shared-resources weights send it there. `prod` has never been deployed: its parameter file, stack policies and gates exist but are untested against a real account. A later deployment is planned with Terraform and Terragrunt on shared central modules (separate spec); this document describes the CloudFormation version as built.
 
 ## Services
 
