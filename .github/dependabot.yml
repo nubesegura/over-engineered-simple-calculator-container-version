@@ -35,16 +35,17 @@ updates:
     directories:
       - /aws/terraform/modules/alarms
       - /aws/terraform/modules/cluster
-      - /aws/terraform/modules/database
       - /aws/terraform/modules/db-rotation
       - /aws/terraform/modules/edge
       - /aws/terraform/modules/ingestion
       - /aws/terraform/modules/registry
       - /aws/terraform/modules/service
-      - /aws/terraform/modules/storage
+      - /aws/terraform/components/cache
+      - /aws/terraform/components/database
       - /aws/terraform/components/nat-scheduler
       - /aws/terraform/components/network
       - /aws/terraform/components/security
+      - /aws/terraform/components/storage
     patterns:
       - '*'
     multi-ecosystem-group: weekly
