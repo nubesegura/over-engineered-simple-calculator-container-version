@@ -9,6 +9,8 @@ select = ["E", "F", "W", "I", "N", "B", "S", "UP", "SIM"]
 [tool.ruff.lint.per-file-ignores]
 # The template tests read the git remote with a fixed argument list, never through a shell.
 "tests/templates/**" = ["S603", "S607"]
+# The block pin test runs git with fixed argument lists.
+"tests/test_workflows.py" = ["S603", "S607"]
 "tests/**" = [
     "S101",  # pytest uses plain asserts
     "S105",  # fake tokens in fixtures
@@ -18,6 +20,7 @@ select = ["E", "F", "W", "I", "N", "B", "S", "UP", "SIM"]
 
 [tool.ruff.lint.isort]
 known-first-party = [
+    "block_pins",
     "iac_common",
     "mask",
     "cfn_params",

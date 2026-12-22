@@ -1,15 +1,21 @@
+# Run every unit with --backend-require-bootstrap, never --backend-bootstrap: the state bucket belongs to the account
+# baseline and is never created, tagged or changed here. Its name comes from TG_STATE_BUCKET, which the caller reads
+# from SSM /addons/org/tfstate/bucket-name. No hooks and no run_cmd.
 locals {
-  # Read environment variables
   env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
   env      = local.env_vars.locals.env
   region   = local.env_vars.locals.aws_region
 
   # Naming convention: <acronym>-<region>-<context>[-<descriptor>]-<env-type>.
   # `context` is the same in every environment, so it lives here and not in env.hcl.
-  context = "oecalc"
+  context     = "oecalc"
+  region_code = replace(local.region, "-", "")
 
-  # State bucket name published by the account add-ons in each member account and Region.
-  state_bucket = run_cmd("--terragrunt-quiet", "aws", "ssm", "get-parameter", "--name", "/addons/org/tfstate/bucket-name", "--query", "Parameter.Value", "--output", "text", "--region", local.region)
+  state_bucket = get_env("TG_STATE_BUCKET", "")
+  checked_state_bucket = (
+    local.state_bucket != "" ? local.state_bucket :
+    tonumber("owner action: account baseline (the state bucket name TG_STATE_BUCKET is empty)")
+  )
 
   # Mandatory business tags (team standard). repo-name must equal the GitHub repository name
   # (the IaC job of aws-ci.yml checks it).
@@ -49,22 +55,21 @@ remote_state {
     if_exists = "overwrite_terragrunt"
   }
   config = {
-    # The state bucket is owned by the account add-ons; its name is read from SSM, never derived.
-    bucket = local.state_bucket
+    bucket = local.checked_state_bucket
     # Forward slashes on every OS: on Windows path_relative_to_include() returns backslashes, which would point a local run
     # at a different state key than the CI.
-    key          = "over-engineered-simple-calculator-container-version/${replace(path_relative_to_include(), "\\", "/")}/terraform.tfstate"
-    region       = local.region
-    encrypt      = true
-    use_lockfile = true # Use native S3 locking
-
-    # Terragrunt creates the bucket on first use: tag it like every other resource.
-    s3_bucket_tags = local.mandatory_tags
+    key    = "over-engineered-simple-calculator-container-version/${replace(path_relative_to_include(), "\\", "/")}/terraform.tfstate"
+    region = local.region
+    # No `encrypt` here on purpose: with it and no key, Terraform asks for SSE-S3 and overrides the bucket default
+    # (SSE-KMS). Without it no encryption header is sent and the default of the baseline bucket applies.
+    use_lockfile          = true # Native S3 locking
+    disable_bucket_update = true
   }
 }
 
 # Naming inputs shared by every unit (merged with the unit and common inputs).
 inputs = {
-  context  = local.context
-  env_type = local.env
+  context     = local.context
+  region_code = local.region_code
+  env_type    = local.env
 }

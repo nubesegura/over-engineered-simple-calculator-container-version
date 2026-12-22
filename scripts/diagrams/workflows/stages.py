@@ -163,7 +163,9 @@ stages = {
         "ubuntu-latest, 20 min; " + GATE,
         "Offline checks of the Terraform and Terragrunt reference in aws/terraform. It is never deployed: CloudFormation is the deployment path.",
         [
-            task("Check out", "Gets the code.", "Checkout Repository"),
+            task(
+                "Check out, set up Python", "Gets the code and Python 3.14 for the pin check.", PY
+            ),
             task(
                 "Set up IaC tooling",
                 "Composite action setup-iac: pinned Terraform, then Terragrunt and TFLint downloaded and checked against SHA-256 values pinned in the action.",
@@ -186,14 +188,19 @@ stages = {
                 "S3 remote state", "root.hcl must keep the S3 backend.", "Validate S3 remote state"
             ),
             task(
-                "Validate every module",
-                "terraform init -backend=false and validate on a clean copy of each module.",
-                "Terraform Validate (every module)",
+                "Block source pins",
+                "Shared block sources must use a release tag whose commit matches block-pins.txt.",
+                "Block source pins",
+            ),
+            task(
+                "Validate modules and components",
+                "terraform init -backend=false and validate on a clean copy of each one.",
+                "Terraform Validate (every module and component)",
             ),
             task(
                 "Run TFLint",
-                "tflint --recursive over aws/terraform/modules.",
-                "TFLint (every module)",
+                "tflint --recursive over aws/terraform/modules and components.",
+                "TFLint (every module and component)",
             ),
         ],
     ),
