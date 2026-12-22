@@ -26,6 +26,29 @@ locals {
   nat_on_schedule      = "cron(0 8 * * ? *)"  # 08:00 on
   nat_time_zone        = "America/Panama"
 
+  # --- Ingestion bucket ---
+  ingest_processed_retention_days = 30
+  ingest_rejected_retention_days  = 30
+  ingest_reports_retention_days   = 30
+
+  # --- Database ---
+  db_instance_class        = "db.t4g.micro"
+  db_multi_az              = false
+  db_backup_retention_days = 1
+  db_export_engine_logs    = false
+  # Delete behavior of a throwaway environment: no protection, no final snapshot, no backups left, changes at once.
+  db_deletion_protection      = false
+  db_skip_final_snapshot      = true
+  db_delete_automated_backups = true
+  db_apply_immediately        = true
+  force_destroy_data          = true
+
+  # --- Cache ---
+  cache_node_type               = "cache.t4g.micro"
+  cache_node_count              = 1
+  cache_snapshot_retention_days = 0
+  cache_apply_immediately       = true
+
   # --- Observability ---
   log_retention_days = 14
 }
