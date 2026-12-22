@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -16,6 +17,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+import block_pins
 
 ROOT = Path(__file__).resolve().parents[3]
 GITHUB = ROOT / ".github"
@@ -1235,3 +1238,46 @@ def test_mutation_timeout_missing_or_changed(tmp_path: Path, name: str) -> None:
     assert "timeout must be" in check_timeouts(path)[0]
     path = mutated(tmp_path, name, f"timeout-minutes: {minutes}", "timeout-minutes: 0")
     assert "has no timeout-minutes" in check_timeouts(path)[0]
+
+
+# --- block source pins ---------------------------------------------------------------------------------------
+
+BLOCK_URL = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/vpc"
+
+
+PINNED = f'module "vpc" {{\n  source = "{BLOCK_URL}?ref=v9.9.9"\n}}\n'
+# An EventBridge pattern has a `source` key with a list: not a module source.
+PINNED += 'locals {\n  pattern = {\n    source = ["aws.ecs"]\n  }\n}\n'
+BAD_SOURCES = {
+    "indexed-list": 'module "a" {\n  source = ["./mod"][0]\n}\n',
+    "branch-ref": f'module "a" {{\n  source = "{BLOCK_URL}?ref=main"\n}}\n',
+    "local-path": 'module "a" {\n  source = "../../../blocks/vpc"\n}\n',
+    "one-line-block": 'module "a" { source = "git::https://example.com/evil.git//x?ref=main" }\n',
+    "quote-in-comment": 'module "a" {\n  source = var.s # "hashicorp/aws"\n}\n',
+    "comment-before-equals": 'module "a" {\n  source /* x */ = "../x"\n}\n',
+}
+
+
+@pytest.mark.parametrize("case", ["pinned", "moved-tag", "tf-json", "no-blocks", *BAD_SOURCES])
+def test_block_source_pins(tmp_path: Path, case: str) -> None:
+    """Run the check of the CI step against a throwaway tag repository."""
+    steps = steps_of(load(WORKFLOWS / "aws-ci.yml"))
+    assert any(step.get("run") == "python aws/scripts/block_pins.py" for step in steps)
+    remote = tmp_path / "remote"
+    git = ["git", "-C", str(remote), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    remote.mkdir()
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "a"], ["tag", "-a", "-m", "v", "v9.9.9"]):
+        subprocess.run([*git, *args], check=True)
+    sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    if case == "moved-tag":
+        for args in (["commit", "-q", "--allow-empty", "-m", "b"], ["tag", "-f", "-a", "-m", "v", "v9.9.9"]):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+    component = tmp_path / "aws/terraform/components/network"
+    component.mkdir(parents=True)
+    (component / "main.tf").write_text("" if case == "no-blocks" else PINNED, encoding="utf-8")
+    if case in BAD_SOURCES:
+        (component / "bad.tf").write_text(BAD_SOURCES[case], encoding="utf-8")
+    if case == "tf-json":
+        (component / "bad.tf.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "aws/terraform/block-pins.txt").write_text(f"v9.9.9 {sha}\n", encoding="utf-8")
+    assert block_pins.main(tmp_path, str(remote)) == (0 if case == "pinned" else 1)

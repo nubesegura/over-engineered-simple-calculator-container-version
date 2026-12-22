@@ -39,12 +39,12 @@ updates:
       - /aws/terraform/modules/db-rotation
       - /aws/terraform/modules/edge
       - /aws/terraform/modules/ingestion
-      - /aws/terraform/modules/nat-scheduler
-      - /aws/terraform/modules/network
       - /aws/terraform/modules/registry
-      - /aws/terraform/modules/security
       - /aws/terraform/modules/service
       - /aws/terraform/modules/storage
+      - /aws/terraform/components/nat-scheduler
+      - /aws/terraform/components/network
+      - /aws/terraform/components/security
     patterns:
       - '*'
     multi-ecosystem-group: weekly

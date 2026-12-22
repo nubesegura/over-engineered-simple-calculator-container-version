@@ -1,13 +1,21 @@
-# Customer managed key and alerts topic (rows 15 and 16 of the resource inventory).
+# Customer managed key, alerts topic and dead-letter queue.
 locals {
   env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+
+  # An empty SUPPORT_EMAIL would delete a confirmed subscription on the next apply: plan and apply stop without it.
+  offline = contains(["init", "validate", "output", "show", "destroy", "state"], get_terraform_command())
+  alert_email = (
+    local.env_vars.locals.alert_email != "" ? local.env_vars.locals.alert_email :
+    local.offline ? "" : tonumber("owner action: SUPPORT_EMAIL is empty (source the untracked .env)")
+  )
 }
 
 terraform {
-  source = "${get_repo_root()}/modules/security"
+  source = "${get_repo_root()}/aws/terraform//components/security"
 }
 
 inputs = {
-  deletion_window_in_days = local.env_vars.locals.kms_deletion_window_days
-  alert_email             = local.env_vars.locals.alert_email
+  kms_deletion_window_days                = local.env_vars.locals.kms_deletion_window_days
+  kms_allow_events_without_source_account = local.env_vars.locals.kms_allow_events_without_source_account
+  alert_email                             = local.alert_email
 }

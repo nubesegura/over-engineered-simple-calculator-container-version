@@ -121,7 +121,7 @@ jobs:
         run: pytest
 
   iac:
-    name: AWS IaC (Terraform and Terragrunt reference, offline)
+    name: AWS IaC (Terraform and Terragrunt, offline)
     if: vars.RUN_CI_ON_GITHUB != 'false' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -169,14 +169,24 @@ jobs:
           fi
           echo "S3 remote state configured"
 
-      - name: Terraform Validate (every module)
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Every block source is the shared repository at a release tag whose commit equals the one recorded in
+      # block-pins.txt (a moved tag fails). Units may only point at components of this repository.
+      - name: Block source pins
+        run: python aws/scripts/block_pins.py
+
+      - name: Terraform Validate (every module and component)
         run: |
           set -euo pipefail
           # Each module is validated in a clean copy, without its lock file, so the working tree stays untouched.
           work="$RUNNER_TEMP/terraform-modules"
           rm -rf "$work"
           mkdir -p "$work"
-          for module in aws/terraform/modules/*/; do
+          for module in aws/terraform/modules/*/ aws/terraform/components/*/; do
             name="$(basename "$module")"
             echo "Validating $name"
             mkdir "$work/$name"
@@ -185,8 +195,11 @@ jobs:
             terraform -chdir="$work/$name" validate
           done
 
-      - name: TFLint (every module)
-        run: tflint --recursive --chdir aws/terraform/modules
+      - name: TFLint (every module and component)
+        run: |
+          set -euo pipefail
+          tflint --recursive --chdir aws/terraform/modules
+          tflint --recursive --chdir aws/terraform/components
 
   # Offline: no AWS credentials. Tools are pinned and hash-locked; checkov reads the skips declared in each
   # resource Metadata. The two root templates (foundation and app) and every nested template are checked.
