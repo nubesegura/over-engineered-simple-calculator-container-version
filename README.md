@@ -5,6 +5,12 @@ for PostgreSQL for the history, built to practice good deployment and operation 
 name, the certificate and the DNS records belong to other repositories; this one publishes its load balancer target in SSM
 and serves the API.
 
+## Status
+
+- `dev`: deployed with CloudFormation on 2026-12-17, verified end to end, and destroyed with the Destroy DEV workflow on 2026-12-21. Nothing of this repository is running in `dev` now, and `dev` API traffic goes to the `sls` backend (weights kept in shared-resources).
+- `prod`: never deployed.
+- Next: the following deployment is planned with Terraform and Terragrunt on shared central modules, as a separate spec; the CloudFormation templates here describe what was deployed and verified.
+
 ## What is here
 
 - Five HTTP services (`calc-add`, `calc-sub`, `calc-mul`, `calc-div`, `history`) behind one internet-facing Application Load

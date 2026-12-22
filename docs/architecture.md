@@ -2,6 +2,8 @@
 
 Diagrams: [layers](architect_layers.png) (logical layers) and [components](architect_components.png) (AWS components); interactive pages: [architecture scenarios](architecture-scenarios.html), [workflows animation](workflows-flow-animation.html), [security groups](security-groups-flow.html) and [HTTP status codes](http-status-codes-flow-animation.html).
 
+Status: the inventory below is the as-built CloudFormation definition. `dev` was deployed on 2026-12-17 and destroyed on 2026-12-21; `prod` was never deployed, so the `prod` columns come from the templates and parameter file, not from a running environment.
+
 ## Contracts with the other repositories
 
 | Contract | Value | Owner |
