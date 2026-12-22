@@ -43,6 +43,15 @@ locals {
   db_apply_immediately        = true
   force_destroy_data          = true
 
+  # --- Application secret and its rotation ---
+  # Dev is destroyed and recreated often: with a recovery window the secret name stays reserved.
+  secret_recovery_window_days = 0
+  # Turn on after the first successful migration, which creates the database user.
+  rotation_enabled = false
+  # Window inside the NAT-on hours (14:00 to 22:00 UTC = 09:00 to 17:00 America/Panama).
+  rotation_window_start_hour_utc = 14
+  rotation_window_duration       = "8h"
+
   # --- Cache ---
   cache_node_type               = "cache.t4g.micro"
   cache_node_count              = 1

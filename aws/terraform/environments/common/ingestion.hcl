@@ -72,7 +72,7 @@ dependency "database" {
 }
 
 dependency "rotation" {
-  config_path = "../rotation"
+  config_path = "../db-rotation"
   mock_outputs = {
     app_secret_arn  = "arn:aws:secretsmanager:us-east-2:111122223333:secret:mock-app"
     app_secret_name = "mock-app"
