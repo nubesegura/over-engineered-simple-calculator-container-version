@@ -14,8 +14,8 @@ start within 75 minutes before the nightly NAT off time (A13); (8) prod: FinOps/
 a non-empty web ACL (A15).
 `--bucket` (deploy): the SAM artifacts bucket named by SSM resolves, belongs to the verified account and lives in
 us-east-2. `--require-secrets`: `ROLE_ARN` and `AWS_ACCOUNT_ID` are non-empty (S2). Warnings (ALB access logs
-off, ALB-log SSM name unreadable) never fail the run. Every check runs even after a failure; exit code 0 when
-every check passes, 1 otherwise.
+off, ALB-log SSM name unreadable; CloudFormation path only) never fail the run. Every check runs even after a
+failure; exit code 0 when every check passes, 1 otherwise.
 
 No message holds an account id, an ARN, a bucket name or a Cognito value: values are masked before use.
 """
@@ -404,7 +404,9 @@ def run_checks(
         attempt("artifacts bucket", lambda: check_artifacts_bucket(factory, account, parameter, masker))
     if env == "prod":
         attempt("prod gates", lambda: check_prod_gates(factory, environ, aws_root, clock, masker))
-    report.warnings.extend(alb_logs_warnings(env, factory, masker, aws_root))
+    # The Terraform path turns the access logs on in its edge unit, from the SSM name of the account add-ons.
+    if environ.get("IAC_TOOL", "").strip() != "terraform":
+        report.warnings.extend(alb_logs_warnings(env, factory, masker, aws_root))
     return report
 
 

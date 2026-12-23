@@ -6,6 +6,8 @@ name: Destroy DEV
 #   3. it runs only from develop (the dev branch) with the dev GitHub environment and the dev AWS account;
 #   4. there is no destroy workflow for prod.
 # The order of the teardown (NAT off, bucket emptied, app root, foundation root, leftover check) is in aws/scripts/cfn_destroy.py.
+# With the variable IAC_TOOL = terraform the units of aws/terraform are destroyed instead: NAT off first, then the units in
+# the reverse of the apply order of deploy.yml, each with a saved destroy plan that may only delete.
 on:
   workflow_dispatch:
     inputs:
@@ -26,6 +28,9 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.14"
+  # Terraform path: the units of deploy.yml in reverse order, in two calls so that no AWS session runs near one hour.
+  TF_DESTROY_FIRST_UNITS: alarms ingestion services edge cache cluster db-rotation
+  TF_DESTROY_LAST_UNITS: database storage registry nat-scheduler security network
 
 jobs:
   destroy:
@@ -45,12 +50,8 @@ jobs:
     steps:
       - name: Reject an unsupported IaC selector
         run: |
-          if [ "$IAC_TOOL" != "cloudformation" ]; then
-            if [ "$IAC_TOOL" = "terraform" ]; then
-              echo "::error::Destroy DEV does not support terraform yet: nothing was destroyed."
-            else
-              echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default."
-            fi
+          if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL" != "terraform" ]; then
+            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default."
             exit 1
           fi
 
@@ -89,6 +90,13 @@ jobs:
           "$RUNNER_TEMP/scripts-venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r aws/scripts/locks/requirements-runtime.txt
           echo "$RUNNER_TEMP/scripts-venv/bin" >> "$GITHUB_PATH"
 
+      - name: Setup Terraform and Terragrunt
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: ./.github/actions/setup-iac
+        with:
+          terraform-version: "1.16.2"
+          terragrunt-version: "1.1.5"
+
       # Branch, configuration (names only), OIDC (one hour), account check and the read-only front checks.
       # The Cognito values reach front_checks.py through env: only (same as deploy.yml); no prod variables for dev.
       - name: Front checks
@@ -105,6 +113,7 @@ jobs:
 
       # Mode plan only lists what would be destroyed; mode destroy runs the order of design annex A4.
       - name: Plan or destroy
+        if: ${{ env.IAC_TOOL == 'cloudformation' }}
         env:
           MODE: ${{ inputs.mode }}
           AWS_REGION: ${{ vars.AWS_REGION }}
@@ -113,6 +122,95 @@ jobs:
           if [ "$MODE" != "destroy" ]; then
             echo "Nothing was destroyed. To destroy, run this workflow again with mode destroy and the repository name in confirm."
           fi
+
+      # -- Terraform path ------------------------------------------------------------------------------------------
+
+      # The unit files evaluate their inputs for the outputs read and the destroy plans; none of the deploy values changes what is deleted.
+      - name: "Terraform: placeholder inputs of the destroy plans"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        run: |
+          : > "$RUNNER_TEMP/no-package.zip"
+          {
+            echo "TG_NAT_SCHEDULER_ZIP=$RUNNER_TEMP/no-package.zip"
+            echo "TG_DB_ROTATION_ZIP=$RUNNER_TEMP/no-package.zip"
+            echo "IMAGE_TAG=destroy-placeholder"
+            echo "MIGRATION_IMAGE_TAG=migrate-destroy-placeholder"
+            echo "SUPPORT_EMAIL=destroy@example.invalid"
+          } >> "$GITHUB_ENV"
+
+      - name: "Terraform: read the outputs for the NAT switch"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: ./.github/actions/tf-units
+        with:
+          units: network nat-scheduler
+          mode: outputs
+
+      # Refuses while shared-resources weighs this backend. Mode destroy turns the NAT off and waits until the gateway
+      # is deleted and its Elastic IP released, before any unit is destroyed.
+      - name: "Terraform: front check and NAT off"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        env:
+          MODE: ${{ inputs.mode }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: python aws/scripts/cfn_destroy.py --env dev --mode "$MODE" --tf-outputs "$RUNNER_TEMP/tf/outputs"
+
+      # One session lasts one hour: it is renewed before each half of the units and before the final steps.
+      - name: "Terraform: renew the credentials for the first units"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: gha-destroy-dev-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: "Terraform: plan or destroy the first units"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: ./.github/actions/tf-units
+        env:
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
+        with:
+          units: ${{ env.TF_DESTROY_FIRST_UNITS }}
+          mode: ${{ inputs.mode == 'destroy' && 'destroy' || 'destroy-plan' }}
+
+      - name: "Terraform: renew the credentials for the last units"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: gha-destroy-dev-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: "Terraform: plan or destroy the last units"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: ./.github/actions/tf-units
+        env:
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
+        with:
+          units: ${{ env.TF_DESTROY_LAST_UNITS }}
+          mode: ${{ inputs.mode == 'destroy' && 'destroy' || 'destroy-plan' }}
+
+      - name: "Terraform: renew the credentials for the final steps"
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'destroy' }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: gha-destroy-dev-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: "Terraform: deregister task definitions and delete pending secrets"
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'destroy' }}
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: >-
+          python aws/scripts/cfn_destroy.py --env dev --mode destroy --tf-outputs "$RUNNER_TEMP/tf/outputs" --after-units
 
       # Read-only. Lists what the destroy left behind (by the repo-name tag, NAT gateways and Elastic IPs included).
       # Deletes can lag in the tagging index, so it is retried. Nothing is copied to the step summary (S1).

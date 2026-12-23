@@ -90,6 +90,9 @@ class FakeEcsReader:
     def describe_services(self, **kwargs: Any) -> dict[str, Any]:
         return {"services": [{"status": self.status}]}
 
+    def describe_tasks(self, **kwargs: Any) -> dict[str, Any]:
+        return {"tasks": [{"lastStatus": self.status}] if self.status else []}
+
 
 class World:
     def __init__(self) -> None:
@@ -259,3 +262,20 @@ def test_an_ecs_cluster_or_service_counts_only_while_it_is_active(world: World, 
     assert world.main()[0] == 0
     world.ecs.status = "ACTIVE"
     assert world.main()[0] == 1
+
+
+def test_a_deleted_ec2_resource_still_in_the_index_does_not_fail(world: World) -> None:
+    arn = f"arn:aws:ec2:us-east-2:{ACCOUNT}:security-group/sg-0fake0001"
+    world.tagging.resources = [arn]
+    groups: list[dict[str, str]] = []
+    world.ec2.describe_security_groups = lambda **kwargs: {"SecurityGroups": groups}  # type: ignore[attr-defined]
+    assert world.main()[0] == 0
+    groups.append({"GroupId": "sg-0fake0001"})
+    assert world.main()[0] == 1
+
+
+@pytest.mark.parametrize(("status", "code"), [("RUNNING", 1), ("STOPPED", 0), ("", 0)])
+def test_an_ecs_task_counts_only_while_it_is_not_stopped(world: World, status: str, code: int) -> None:
+    world.tagging.resources = [f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/ecsc-fake-dev/0fake0001"]
+    world.ecs.status = status
+    assert world.main()[0] == code

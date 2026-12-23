@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import socket
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,7 @@ def test_destroy_walk_through_uses_only_the_injected_fakes(attempts: list[str], 
         sleep=world.sleep,
         aws_root=REAL_AWS,
         emit=lines.append,
+        clock=lambda: datetime(2026, 12, 23, 17, tzinfo=UTC),  # noon in Panama: outside the refused window
     )
     assert code == 0
     assert attempts == []

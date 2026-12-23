@@ -14,8 +14,12 @@
 6. delete the foundation root and wait (ECR repositories empty on delete in dev);
 7. dev secrets left pending deletion are deleted without recovery, so the next window can reuse the names.
 
+Mode destroy is refused from 07:00 to 08:20 America/Panama: the morning schedule would create the NAT gateway again.
+
 Only dev can be destroyed. The typed repository name is checked by the workflow. The baseline log bucket is
 never read or changed, and `IAC_TOOL` is not read. Identifiers are masked before use and never printed.
+
+`--tf-outputs` (Terraform path): steps 1 and 2 only; `--after-units`: task definitions deregistered, then step 7.
 
 Exit codes: 0 done; 1 refused or failed (the message names the cause, never a value).
 """
@@ -30,8 +34,11 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from datetime import time as time_of_day
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -52,6 +59,7 @@ from iac_common import (
     read_registry,
     redact,
 )
+from images import IMAGES
 from mask import Masker
 
 DESTROYABLE_ENV = "dev"
@@ -61,6 +69,9 @@ LIVE_NAT_STATES = ["pending", "available", "deleting"]
 BUCKET_BATCH = 1000
 MAX_EMPTY_PASSES = 500
 DELETED = frozenset({"DELETE_COMPLETE"})
+# The 08:00 schedule would create the NAT gateway again while the destroy runs.
+MORNING = (time_of_day(7, 0), time_of_day(8, 20))
+NAT_TIME_ZONE = "America/Panama"
 
 
 @dataclass
@@ -341,6 +352,63 @@ def _plan(
     return lines
 
 
+def terraform_steps(
+    env: str, folder: Path, *, mode: str, after_units: bool, region: str, factory: ClientFactory, emit: Emit,
+    sleep: Sleep, masker: Masker, aws_root: Path = AWS_ROOT,
+) -> None:  # fmt: skip
+    """Terraform path, around the unit destroys: before them the weight check and NAT off, after them the leftovers."""
+    if env != DESTROYABLE_ENV:
+        raise ScriptError(f"refusing: only {DESTROYABLE_ENV} can be destroyed")
+    registry = read_registry(aws_root)
+    if after_units and mode == "destroy":
+        # `skip_destroy` keeps the task definition revisions ACTIVE: those of the seven families are deregistered.
+        ecs = factory("ecs", region)
+        with _aws("deregister the task definitions"):
+            for image in IMAGES:
+                family = f"ecst-{region.replace('-', '')}-oecalc-ecs-{image.name}-{env}"
+                # The list shrinks as revisions are deregistered, so it is read again until it is empty.
+                for _ in range(MAX_EMPTY_PASSES):
+                    arns = ecs.list_task_definitions(familyPrefix=family, status="ACTIVE")["taskDefinitionArns"]
+                    if not arns:
+                        break
+                    for arn in arns:
+                        ecs.deregister_task_definition(taskDefinition=arn)
+                    emit(f"{image.name}: {len(arns)} task definition revision(s) deregistered")
+                else:
+                    raise ScriptError(f"{image.name}: task definitions still ACTIVE after the maximum number of passes")
+        names = ((registry.get("mustNotExist") or {}).get(env) or {}).get("secrets", [])
+        force_delete_pending_secrets(factory("secretsmanager", region), names, emit)
+        return
+    emit(check_backend_weight(env, factory, region, masker, aws_root, registry))
+    network, switch = (read_json_object(folder / f"{u}.json", "unit outputs") for u in ("network", "nat-scheduler"))
+    vpc_id, function = network.get("vpc_id", {}).get("value"), switch.get("function_name", {}).get("value")
+    if not vpc_id:
+        emit("NAT step skipped: the network unit has no VPC")
+        return
+    masker.mask_many((vpc_id, function or ""), always=True)
+    ec2 = factory("ec2", region)
+    if mode == "plan":
+        emit(f"NAT gateways live (would be turned off and awaited): {live_nat_count(ec2, vpc_id)}")
+    elif function:
+        found = Foundation(vpc_id, function, bucket="")
+        nat_off(factory("lambda", region), ec2, found, str(registry["repository"]), env, sleep, emit)
+    elif live_nat_count(ec2, vpc_id):
+        raise ScriptError("refusing: a NAT gateway is live and there is no switch function to turn it off")
+    emit(guardduty_blockers(ec2, vpc_id) or "no GuardDuty-managed endpoint or security group in the VPC")
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def check_morning_window(now: datetime) -> None:
+    if MORNING[0] <= now.astimezone(ZoneInfo(NAT_TIME_ZONE)).time() < MORNING[1]:
+        raise ScriptError(
+            f"the morning NAT schedule would turn the gateway on again: start before {MORNING[0]:%H:%M} or after "
+            f"{MORNING[1]:%H:%M} {NAT_TIME_ZONE}"
+        )
+
+
 def destroy(
     env: str,
     *,
@@ -392,11 +460,14 @@ def main(
     sleep: Sleep = time.sleep,
     aws_root: Path = AWS_ROOT,
     emit: Emit = print_line,
+    clock: Callable[[], datetime] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--env", required=True)
     parser.add_argument("--mode", choices=MODES, default="plan")
     parser.add_argument("--profile")
+    parser.add_argument("--tf-outputs", type=Path, help="Terraform path: folder with the unit outputs")
+    parser.add_argument("--after-units", action="store_true", help="Terraform path: the steps after the unit destroys")
     args = parser.parse_args(argv)
     variables = os.environ if environ is None else environ
     masker = Masker(emit)
@@ -405,6 +476,16 @@ def main(
         region = variables.get("AWS_REGION", "").strip()
         if entry and region != entry["region"]:
             raise ScriptError("region mismatch: AWS_REGION differs from the registry region")
+        # Not for --after-units: by then the units are gone and only leftovers are removed.
+        if args.mode == "destroy" and not args.after_units:
+            check_morning_window((clock or _now)())
+        if args.tf_outputs:
+            terraform_steps(
+                args.env, args.tf_outputs, mode=args.mode, after_units=args.after_units, region=region,
+                factory=factory or make_client_factory(args.profile), emit=emit, sleep=sleep, masker=masker,
+                aws_root=aws_root,
+            )  # fmt: skip
+            return 0
         result = destroy(
             args.env,
             mode=args.mode,

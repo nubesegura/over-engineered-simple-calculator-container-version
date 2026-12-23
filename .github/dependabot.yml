@@ -33,7 +33,7 @@ updates:
 
   - package-ecosystem: terraform
     directories:
-      - /aws/terraform/modules/alarms
+      - /aws/terraform/components/alarms
       - /aws/terraform/components/cache
       - /aws/terraform/components/cluster
       - /aws/terraform/components/database

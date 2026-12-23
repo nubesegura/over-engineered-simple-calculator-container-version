@@ -74,4 +74,13 @@ locals {
 
   # --- Observability ---
   log_retention_days = 14
+
+  # --- Alarm thresholds ---
+  alarm_service_cpu_percent    = 80
+  alarm_service_memory_percent = 80
+  alarm_alb_5xx_count          = 5
+  alarm_target_5xx_count       = 5
+  alarm_db_free_storage_bytes  = 2147483648
+  alarm_db_connections         = 60
+  alarm_db_cpu_percent         = 80
 }
