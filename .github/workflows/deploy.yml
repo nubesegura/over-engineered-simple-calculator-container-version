@@ -5,6 +5,7 @@ name: Deploy (reusable)
 # Called by deploy-dev.yml and deploy-prod.yml; the GitHub environment of the same name provides the secrets
 # and variables and, for prod, the manual approval gate. The input mode is "deploy" (default), "review-only"
 # or "evidence" (dev only): the last two stop after the change sets and execute nothing.
+# IAC_TOOL picks the path: unset or cloudformation, or terraform (dev only; Terragrunt units, tf-units action).
 # No id-like value is written to GITHUB_OUTPUT, the step summary or annotations: the scripts mask what they read.
 on:
   workflow_call:
@@ -34,6 +35,10 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.14"
+  # Terraform path (dev): units in apply order; NAT on, image push and migration run between the two lists.
+  # The alarms unit is left out until its shared block exists (task 4.1): add it at the end of TF_APP_UNITS.
+  TF_FOUNDATION_UNITS: network security nat-scheduler registry storage database db-rotation cluster cache
+  TF_APP_UNITS: edge services ingestion
 
 jobs:
   deploy:
@@ -56,9 +61,11 @@ jobs:
     steps:
       # First step, before checkout and before any context is read: nothing is printed except this message.
       - name: Reject an unsupported IaC selector
+        env:
+          TARGET: ${{ inputs.environment }}
         run: |
-          if [ "$IAC_TOOL" != "cloudformation" ]; then
-            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default."
+          if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL:$TARGET" != "terraform:dev" ]; then
+            echo "::error::Unsupported value for the IAC_TOOL variable. Use cloudformation (default), or terraform for dev only."
             exit 1
           fi
 
@@ -91,6 +98,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "$MODE" = "evidence" ] && [ "$IAC_TOOL" = "terraform" ]; then
+            echo "::error::Mode evidence exists for the cloudformation path only"
+            exit 1
+          fi
           echo "Mode: $MODE"
 
       # Installs and the offline builds run before the AWS credentials exist, so no package code sees them.
@@ -137,6 +148,30 @@ jobs:
           IMAGE_TAG: ${{ github.sha }}
         run: python aws/scripts/images.py build --env "$TARGET"
 
+      - name: Setup Terraform and Terragrunt
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: ./.github/actions/setup-iac
+        with:
+          terraform-version: "1.16.2"
+          terragrunt-version: "1.1.5"
+
+      # Zips of the two helper functions from the `sam build` output, with fixed times and order so that the same
+      # sources give the same hash; the migration tag is a content hash. No AWS call.
+      - name: Package the helper functions
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        run: |
+          build="$RUNNER_TEMP/oecalc-ecs-dev/foundation/build"
+          for item in NAT_SCHEDULER:SchedulerStack/NatSchedulerFunction DB_ROTATION:RotationStack/RotationFunction; do
+            zip_path="$RUNNER_TEMP/${item%%:*}.zip"
+            cd "$build/${item#*:}"
+            find . -exec touch -h -d @315532800 {} +
+            find . -type f | LC_ALL=C sort | zip -q -X "$zip_path" -@
+            echo "TG_${item%%:*}_ZIP=$zip_path" >> "$GITHUB_ENV"
+          done
+          cd "$GITHUB_WORKSPACE"
+          tag=$(PYTHONPATH=aws/scripts python -c 'import images; print(images.migration_tag())')
+          echo "MIGRATION_IMAGE_TAG=$tag" >> "$GITHUB_ENV"
+
       # Branch, configuration (names only), OIDC (one hour), account check and the read-only front checks.
       # The Cognito values and the prod gate variables reach front_checks.py through env: only.
       - name: Front checks
@@ -159,6 +194,7 @@ jobs:
       # empty), default security group lock, NAT on, image push, migration task, app change set (guard, execute).
       # Modes review-only and evidence stop after the change sets and execute nothing.
       - name: Deploy
+        if: ${{ env.IAC_TOOL == 'cloudformation' }}
         env:
           TARGET: ${{ inputs.environment }}
           MODE: ${{ inputs.mode }}
@@ -173,6 +209,52 @@ jobs:
           if [ "$MODE" = "evidence" ]; then FLAGS+=(--evidence); fi
           python aws/scripts/cfn_deploy.py deploy --env "$TARGET" "${FLAGS[@]}"
 
+      # Terraform path: plan, check and apply, one unit at a time. Mode review-only plans every unit and applies nothing.
+      - name: Terraform foundation units
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        uses: ./.github/actions/tf-units
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          SUPPORT_EMAIL: ${{ secrets.SUPPORT_EMAIL }}
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
+        with:
+          units: >-
+            ${{ inputs.mode == 'deploy' && env.TF_FOUNDATION_UNITS
+            || format('{0} {1}', env.TF_FOUNDATION_UNITS, env.TF_APP_UNITS) }}
+          mode: ${{ inputs.mode }}
+
+      # Writes only when the secret has no current value, so a rotated password is never overwritten (design 7.3b).
+      - name: First value of the application secret
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          value() { jq -er ".$2.value" "$RUNNER_TEMP/tf/outputs/$1.json"; }
+          host=$(value database address)
+          echo "::add-mask::$host"
+          python aws/scripts/secret_seed.py --secret-id "$(value db-rotation app_secret_name)" \
+            --db-host "$host" --db-port "$(value database port)" --db-name "$(value database db_name)"
+
+      - name: NAT on, image push and migration
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: python aws/scripts/cfn_deploy.py deploy --env dev --tf-outputs "$RUNNER_TEMP/tf/outputs"
+
+      - name: Terraform app units
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+        uses: ./.github/actions/tf-units
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          SUPPORT_EMAIL: ${{ secrets.SUPPORT_EMAIL }}
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
+        with:
+          units: ${{ env.TF_APP_UNITS }}
+          mode: ${{ inputs.mode }}
+
       # Without a token the API must answer 401, and the preflight must carry the CORS header. The script reads
       # and masks the stack outputs itself; nothing is handed over through GITHUB_OUTPUT.
       - name: Smoke test
@@ -180,12 +262,15 @@ jobs:
         env:
           TARGET: ${{ inputs.environment }}
           AWS_REGION: ${{ vars.AWS_REGION }}
-        run: python aws/scripts/smoke_test.py --env "$TARGET"
+        run: |
+          FLAGS=()
+          if [ "$IAC_TOOL" = "terraform" ]; then FLAGS+=(--tf-outputs "$RUNNER_TEMP/tf/outputs"); fi
+          python aws/scripts/smoke_test.py --env "$TARGET" "${FLAGS[@]}"
 
       # Dev rehearsal of the prod nested stack policies (sets them, reads them back, restores allow-all).
       # A pass is the evidence the owner records in PROD_NESTED_POLICY_REHEARSAL; this workflow never writes that variable.
       - name: Rehearse nested stack policies (cfn_deploy.py check-nested-policy --env dev)
-        if: ${{ inputs.environment == 'dev' && inputs.mode == 'deploy' }}
+        if: ${{ inputs.environment == 'dev' && inputs.mode == 'deploy' && env.IAC_TOOL == 'cloudformation' }}
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: python aws/scripts/cfn_deploy.py check-nested-policy --env dev

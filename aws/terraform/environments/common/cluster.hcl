@@ -1,6 +1,8 @@
 # ECS cluster, migration task and the policy of the master secret.
 locals {
-  env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+  # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
+  mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
+  env_vars      = read_terragrunt_config(find_in_parent_folders("env.hcl"))
 
   # Content hash of the migration image, as aws/scripts/images.py computes it (migration_tag()).
   migration_tag = get_env("MIGRATION_IMAGE_TAG", "")
@@ -19,7 +21,7 @@ dependency "network" {
     private_subnet_ids    = ["subnet-00000000000000000", "subnet-11111111111111111"]
     job_security_group_id = "sg-00000000000000000"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "security" {
@@ -27,7 +29,7 @@ dependency "security" {
   mock_outputs = {
     kms_key_arn = "arn:aws:kms:us-east-2:111122223333:key/00000000-0000-0000-0000-000000000000"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "registry" {
@@ -36,7 +38,7 @@ dependency "registry" {
     repository_urls = { migrate = "111122223333.dkr.ecr.us-east-2.amazonaws.com/mock-migrate" }
     repository_arns = { migrate = "arn:aws:ecr:us-east-2:111122223333:repository/mock-migrate" }
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "database" {
@@ -47,7 +49,7 @@ dependency "database" {
     db_name           = "calculator"
     master_secret_arn = "arn:aws:secretsmanager:us-east-2:111122223333:secret:rds!db-mock"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "rotation" {
@@ -56,7 +58,7 @@ dependency "rotation" {
     app_secret_arn    = "arn:aws:secretsmanager:us-east-2:111122223333:secret:mock-app"
     function_role_arn = "arn:aws:iam::111122223333:role/mock-rotation"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 inputs = {

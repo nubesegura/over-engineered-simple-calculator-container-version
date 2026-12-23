@@ -304,7 +304,7 @@ stages = {
         [
             task(
                 "Reject other IaC selector",
-                "First step: IAC_TOOL must be unset or cloudformation, otherwise the job fails before the checkout.",
+                "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev, otherwise the job fails before the checkout.",
                 "Reject an unsupported IaC selector",
             ),
             task("Check out", "Gets the code of the run.", "Checkout Repository"),
@@ -337,6 +337,11 @@ stages = {
                 "Build seven images",
                 "aws/scripts/images.py build: six service images tagged with the commit SHA and the migration image tagged migrate-<content hash>, linux/arm64, local only.",
                 "Build images",
+            ),
+            task(
+                "Terraform tools and zips",
+                "Only with IAC_TOOL=terraform: pinned Terraform and Terragrunt, reproducible zips of the two helper functions and the migration image tag.",
+                ["Setup Terraform and Terragrunt", "Package the helper functions"],
             ),
         ],
     ),
@@ -383,8 +388,8 @@ stages = {
         [
             task(
                 "Foundation change set",
-                "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped.",
-                DEPLOY,
+                "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time; a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
+                [DEPLOY, "Terraform foundation units"],
             ),
             task(
                 "Lock default security group",
@@ -393,8 +398,12 @@ stages = {
             ),
             task(
                 "NAT on",
-                "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway.",
-                DEPLOY,
+                "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway. With terraform, the application secret first gets its value when it has none.",
+                [
+                    DEPLOY,
+                    "First value of the application secret",
+                    "NAT on, image push and migration",
+                ],
             ),
             task(
                 "Push images",
@@ -408,8 +417,8 @@ stages = {
             ),
             task(
                 "App change set",
-                "App root change set with the masked foundation outputs as typed parameters, guard, execute.",
-                DEPLOY,
+                "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services and ingestion, with the same plan check.",
+                [DEPLOY, "Terraform app units"],
             ),
             task(
                 "prod: protect the stacks",

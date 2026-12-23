@@ -1,7 +1,9 @@
 # CSV ingestion: ingest task definition, its roles and log group, the S3 upload rule that runs it and the
 # failed-task alert rule.
 locals {
-  env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+  # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
+  mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
+  env_vars      = read_terragrunt_config(find_in_parent_folders("env.hcl"))
 
   # Images are built and pushed before the plan, tagged with the commit SHA.
   image_tag = get_env("IMAGE_TAG", "")
@@ -20,7 +22,7 @@ dependency "network" {
     private_subnet_ids    = ["subnet-00000000000000000", "subnet-11111111111111111"]
     job_security_group_id = "sg-00000000000000000"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "security" {
@@ -30,7 +32,7 @@ dependency "security" {
     alert_topic_arn       = "arn:aws:sns:us-east-2:111122223333:mock-topic"
     dead_letter_queue_arn = "arn:aws:sqs:us-east-2:111122223333:mock-queue"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "registry" {
@@ -39,7 +41,7 @@ dependency "registry" {
     repository_urls = { ingest = "111122223333.dkr.ecr.us-east-2.amazonaws.com/mock-ingest" }
     repository_arns = { ingest = "arn:aws:ecr:us-east-2:111122223333:repository/mock-ingest" }
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "database" {
@@ -49,7 +51,7 @@ dependency "database" {
     port    = 5432
     db_name = "calculator"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "rotation" {
@@ -57,7 +59,7 @@ dependency "rotation" {
   mock_outputs = {
     app_secret_arn = "arn:aws:secretsmanager:us-east-2:111122223333:secret:mock-app"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "storage" {
@@ -66,7 +68,7 @@ dependency "storage" {
     ingest_bucket_name = "mock-ingest-bucket"
     ingest_bucket_arn  = "arn:aws:s3:::mock-ingest-bucket"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "cluster" {
@@ -74,7 +76,7 @@ dependency "cluster" {
   mock_outputs = {
     cluster_arn = "arn:aws:ecs:us-east-2:111122223333:cluster/mock-cluster"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 inputs = {

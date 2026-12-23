@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+import cfn_deploy
 from iac_common import (
     AWS_ROOT,
     ENVIRONMENTS,
@@ -232,6 +233,7 @@ def main(
     parser.add_argument("--env", required=True, choices=ENVIRONMENTS)
     parser.add_argument("--tries", type=int, default=DEFAULT_TRIES)
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SECONDS)
+    parser.add_argument("--tf-outputs", type=Path, help="Terraform path: folder of the unit output files")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -243,7 +245,11 @@ def main(
     try:
         require_environment(args.env)
         host, origin = api_host_and_origin(args.env, aws_root)
-        target = load_balancer_target(args.env, factory or make_client_factory(), masker, aws_root)
+        if args.tf_outputs:
+            sources = {OUTPUT_KEY: ("edge", "dns_name")}
+            target = cfn_deploy.terraform_outputs(args.tf_outputs, sources, masker)[OUTPUT_KEY]
+        else:
+            target = load_balancer_target(args.env, factory or make_client_factory(), masker, aws_root)
         run_smoke_test(
             host,
             validate_name("load balancer DNS name", target),

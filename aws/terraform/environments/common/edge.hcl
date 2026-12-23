@@ -1,6 +1,8 @@
 # Load balancer with its listeners, target groups, rules and the published alias target.
 locals {
-  env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+  # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
+  mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
+  env_vars      = read_terragrunt_config(find_in_parent_folders("env.hcl"))
 
   # GitHub environment variables in the workflows, shell variables in local runs.
   cognito_user_pool_id  = get_env("COGNITO_USER_POOL_ID", "")
@@ -22,7 +24,7 @@ dependency "network" {
     public_subnet_ids     = ["subnet-00000000000000000", "subnet-11111111111111111"]
     alb_security_group_id = "sg-00000000000000000"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 inputs = {
