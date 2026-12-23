@@ -1,6 +1,8 @@
 # NAT scheduler function, its schedules and its errors alarm. The NAT gateway is not in the state.
 locals {
-  env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+  # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
+  mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
+  env_vars      = read_terragrunt_config(find_in_parent_folders("env.hcl"))
 
   # Function package, built and uploaded before the plan (the zip holds the `sam build` output of the function):
   #   TG_NAT_SCHEDULER_ZIP  absolute path of the zip
@@ -26,7 +28,7 @@ dependency "network" {
     private_route_table_id = "rtb-00000000000000000"
     nat_eip_allocation_id  = "eipalloc-00000000000000000"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 dependency "security" {
@@ -36,7 +38,7 @@ dependency "security" {
     alert_topic_arn       = "arn:aws:sns:us-east-2:111122223333:mock-topic"
     dead_letter_queue_arn = "arn:aws:sqs:us-east-2:111122223333:mock-queue"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 inputs = {

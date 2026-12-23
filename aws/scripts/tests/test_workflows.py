@@ -791,7 +791,7 @@ def check_deploy_modes(path: Path) -> Problems:
     if squash(step_named(data, "deploy", "Smoke test").get("if", "")) != "${{ inputs.mode == 'deploy' }}":
         problems.append("deploy.yml: the smoke test must run in mode deploy only")
     rehearsal = squash(step_named(data, "deploy", "Rehearse").get("if", ""))
-    if rehearsal != "${{ inputs.environment == 'dev' && inputs.mode == 'deploy' }}":
+    if rehearsal != "${{ inputs.environment == 'dev' && inputs.mode == 'deploy' && env.IAC_TOOL == 'cloudformation' }}":
         problems.append("deploy.yml: the nested policy rehearsal must run in dev and mode deploy only")
     return problems
 

@@ -593,7 +593,7 @@ rs(
 DATA: dict[str, Any] = {
     "title": "Calculator, ECS version: GitHub Actions pipelines",
     "subtitle": "Nine workflow files: CI with the AWS and Azure gates, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV, the security scan and the custom rules scan",
-    "asOf": "2026-12-17",
+    "asOf": "2026-12-23",
     "source": ".github/workflows/*.yml, .github/actions/*/action.yml and aws/scripts/ (working tree); the tools of the private rules repository are not read by the page build",
     "files": files,
     "stages": stages,

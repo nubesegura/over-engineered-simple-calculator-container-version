@@ -1,0 +1,90 @@
+name: Terraform units (plan, check, apply)
+description: >-
+  For each unit, in the given order: saved Terragrunt plan, check of the plan JSON (check.jq) and, in mode deploy,
+  apply of exactly that plan and read of its outputs into $RUNNER_TEMP/tf/outputs. Never `run --all`. Tool output
+  goes to files; only action, address and type of each change and the masked error lines reach the public log.
+  Needs AWS credentials, Terraform, Terragrunt and the environment the unit files read.
+
+inputs:
+  units:
+    description: Unit names under aws/terraform/environments/dev, space separated, in apply order
+    required: true
+  mode:
+    description: "deploy, or review-only (mock outputs allowed for missing dependencies, nothing applied)"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Plan, check and apply
+      shell: bash
+      env:
+        UNITS: ${{ inputs.units }}
+        MODE: ${{ inputs.mode }}
+        CHECK: ${{ github.action_path }}/check.jq
+        TG_BACKEND_REQUIRE_BOOTSTRAP: "true" # a missing state bucket stops the run; nothing creates it
+      run: |
+        set -euo pipefail
+        umask 077
+        case "$MODE" in
+          deploy) export TG_ALLOW_MOCKS=false ;;
+          review-only) export TG_ALLOW_MOCKS=true ;;
+          *) echo "::error::Mode must be deploy or review-only"; exit 1 ;;
+        esac
+        work="$RUNNER_TEMP/tf"
+        mkdir -p "$work/outputs"
+        hide='s#arn:aws[a-z-]*:[^ "]*#***#g; s#s3://[^ "]*#***#g; s#[0-9]{12}#***#g; s#[^ "]+@[^ "]+#***#g; s#[A-Za-z0-9.-]+\.amazonaws\.com#***#g'
+        # Network ids, UUIDs (KMS keys) and bucket names; first, so that no rule above cuts them in two.
+        hide='s#\b(vpc|subnet|sg|sgr|rtb|igw|eni|nat|eipalloc|eipassoc|acl|vpce)-[0-9a-f]{8,}#***#g; s#[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}#***#g; s#\bbckt-[a-z0-9-]+#***#g; '"$hide"
+
+        TG_STATE_BUCKET=$(aws ssm get-parameter --name /addons/org/tfstate/bucket-name --query Parameter.Value --output text 2>/dev/null) || TG_STATE_BUCKET=""
+        if [ -z "$TG_STATE_BUCKET" ]; then
+          echo "::error::owner action: account baseline (the state bucket name cannot be read)"
+          exit 1
+        fi
+        TG_ARTIFACT_BUCKET=$(aws ssm get-parameter --name /addons/org/sam-artifacts/bucket-name --query Parameter.Value --output text 2>/dev/null) || TG_ARTIFACT_BUCKET=""
+        if [ -z "$TG_ARTIFACT_BUCKET" ]; then
+          echo "::error::owner action: account add-ons (the artifacts bucket name cannot be read)"
+          exit 1
+        fi
+        echo "::add-mask::$TG_STATE_BUCKET"
+        echo "::add-mask::$TG_ARTIFACT_BUCKET"
+        export TG_STATE_BUCKET TG_ARTIFACT_BUCKET
+
+        tg() { terragrunt --working-dir "aws/terraform/environments/dev/$unit" --non-interactive "$@"; }
+        fail() {
+          grep -E 'Error|ERROR' "$log" | head -n 30 | sed -E "$hide" >&2 || true
+          echo "::error::$1 of the $unit unit failed"
+          exit 1
+        }
+
+        for unit in $UNITS; do
+          plan="$work/$unit.tfplan"
+          log="$work/$unit.log"
+          tg plan -input=false -no-color -out="$plan" > "$log" 2>&1 || fail "the plan"
+          tg show -json "$plan" > "$plan.json" 2> "$log" || fail "the plan rendering"
+          [ -s "$plan.json" ] || fail "the plan rendering"
+          jq -r -f "$CHECK" "$plan.json" > "$work/$unit.changes" 2> "$log" || fail "the plan check"
+          changes=$(sed -E "$hide" "$work/$unit.changes")
+          title="$unit ($MODE)"
+          printf '%s\n' "$title" "${changes:-no changes}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -q '^BLOCKED ' "$work/$unit.changes"; then
+            echo "::error::The plan of the $unit unit deletes, replaces or forgets a resource (BLOCKED lines); nothing of it was applied"
+            exit 1
+          fi
+          if [ "$MODE" = "deploy" ]; then
+            case "$unit" in
+              nat-scheduler) zip_path="$TG_NAT_SCHEDULER_ZIP" ;;
+              db-rotation) zip_path="$TG_DB_ROTATION_ZIP" ;;
+              *) zip_path="" ;;
+            esac
+            if [ -n "$zip_path" ]; then
+              digest=$(sha256sum "$zip_path")
+              key="over-engineered-simple-calculator-container-version/dev/$unit/${digest%% *}.zip"
+              aws s3 cp "$zip_path" "s3://$TG_ARTIFACT_BUCKET/$key" --only-show-errors > "$log" 2>&1 || fail "the package upload"
+            fi
+            tg apply -input=false -no-color "$plan" > "$log" 2>&1 || fail "the apply"
+            tg output -json > "$work/outputs/$unit.json" 2> "$log" || fail "the output read"
+          fi
+          rm -f "$plan" "$plan.json"
+        done

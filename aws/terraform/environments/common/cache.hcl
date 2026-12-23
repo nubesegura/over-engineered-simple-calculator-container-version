@@ -1,6 +1,8 @@
 # Redis read cache, its security group and the services egress rule to it.
 locals {
-  env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+  # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
+  mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
+  env_vars      = read_terragrunt_config(find_in_parent_folders("env.hcl"))
 }
 
 terraform {
@@ -14,7 +16,7 @@ dependency "network" {
     private_subnet_ids    = ["subnet-00000000000000000", "subnet-11111111111111111"]
     svc_security_group_id = "sg-00000000000000000"
   }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
+  mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
 inputs = {

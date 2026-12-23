@@ -3,7 +3,8 @@
 
     python aws/scripts/front_checks.py --env dev|prod [--bucket] [--require-secrets] [--profile P]
 
-Always: (1) `IAC_TOOL` is unset or `cloudformation`; (2) the verified account equals `AWS_ACCOUNT_ID` when
+Always: (1) `IAC_TOOL` is unset or `cloudformation` (`terraform`: dev only,
+without check 6); (2) the verified account equals `AWS_ACCOUNT_ID` when
 that variable is set; (3) the baseline permissions boundary policy exists; (4) the API certificate named by
 SSM exists and is ISSUED; (5) the Cognito values are present in the environment (`COGNITO_USER_POOL_ID`,
 `COGNITO_APP_CLIENT_ID`: presence only, never printed); (6) the names of `mustNotExist` are free, checked only
@@ -100,10 +101,11 @@ def boundary_name(env: str, aws_root: Path = AWS_ROOT) -> str:
     return name
 
 
-def check_iac_tool(environ: Mapping[str, str]) -> None:
-    """IAC_TOOL unset (the default) or `cloudformation`; the value is never shown."""
-    if environ.get("IAC_TOOL", "").strip() not in ("", "cloudformation"):
-        raise FrontCheckError("IAC_TOOL must be cloudformation: this repository deploys with CloudFormation only")
+def check_iac_tool(environ: Mapping[str, str], env: str) -> None:
+    """IAC_TOOL unset (the default), `cloudformation`, or `terraform` in dev; the value is never shown."""
+    tool = environ.get("IAC_TOOL", "").strip()
+    if tool not in ("", "cloudformation") and (tool, env) != ("terraform", "dev"):
+        raise FrontCheckError("IAC_TOOL must be cloudformation, or terraform for dev only")
 
 
 def check_secrets_present(environ: Mapping[str, str]) -> None:
@@ -379,7 +381,7 @@ def run_checks(
     masker.mask_many(
         (environ.get(name, "") for name in ("ROLE_ARN", "AWS_ACCOUNT_ID", *COGNITO_VARIABLES)), always=True
     )
-    attempt("IAC_TOOL", lambda: check_iac_tool(environ))
+    attempt("IAC_TOOL", lambda: check_iac_tool(environ, env))
     if require_secrets:
         attempt("secrets present", lambda: check_secrets_present(environ))
     attempt("cognito values", lambda: check_cognito(environ, masker))
@@ -394,7 +396,9 @@ def run_checks(
     attempt("account", lambda: check_account(account, environ))
     attempt("permissions boundary", lambda: check_boundary(factory, account, boundary))
     attempt("certificate", lambda: check_certificate(env, factory, masker, aws_root))
-    attempt("reserved names", lambda: check_names_free(env, factory, aws_root))
+    # Terraform owns these names through its state and has no root stacks to tell a first deploy from a later one.
+    if environ.get("IAC_TOOL", "").strip() != "terraform":
+        attempt("reserved names", lambda: check_names_free(env, factory, aws_root))
     if bucket:
         parameter = str(read_registry(aws_root)["artifactsBucketParameter"])
         attempt("artifacts bucket", lambda: check_artifacts_bucket(factory, account, parameter, masker))

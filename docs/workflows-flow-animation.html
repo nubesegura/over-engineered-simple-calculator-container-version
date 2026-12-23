@@ -70,7 +70,7 @@ details{background:var(--panel);border:1px solid var(--line);margin-bottom:8px;p
 const DATA = {
  "title": "Calculator, ECS version: GitHub Actions pipelines",
  "subtitle": "Nine workflow files: CI with the AWS and Azure gates, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV, the security scan and the custom rules scan",
- "asOf": "2026-12-17",
+ "asOf": "2026-12-23",
  "source": ".github/workflows/*.yml, .github/actions/*/action.yml and aws/scripts/ (working tree); the tools of the private rules repository are not read by the page build",
  "files": {
   "ci.yml": {
@@ -715,12 +715,12 @@ const DATA = {
    "tasks": [
     {
      "t": "Reject other IaC selector",
-     "do": "First step: IAC_TOOL must be unset or cloudformation, otherwise the job fails before the checkout.",
+     "do": "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev, otherwise the job fails before the checkout.",
      "steps": [
       "Reject an unsupported IaC selector"
      ],
      "lines": [
-      58
+      63
      ]
     },
     {
@@ -730,7 +730,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      65
+      72
      ]
     },
     {
@@ -740,7 +740,7 @@ const DATA = {
       "Validate the branch and the mode"
      ],
      "lines": [
-      68
+      75
      ]
     },
     {
@@ -751,8 +751,8 @@ const DATA = {
       "Install script dependencies"
      ],
      "lines": [
-      97,
-      103
+      108,
+      114
      ]
     },
     {
@@ -762,7 +762,7 @@ const DATA = {
       "Setup SAM CLI"
      ],
      "lines": [
-      111
+      122
      ]
     },
     {
@@ -773,8 +773,8 @@ const DATA = {
       "Set up Docker Buildx"
      ],
      "lines": [
-      120,
-      125
+      131,
+      136
      ]
     },
     {
@@ -784,7 +784,7 @@ const DATA = {
       "Build functions and templates"
      ],
      "lines": [
-      128
+      139
      ]
     },
     {
@@ -794,7 +794,19 @@ const DATA = {
       "Build images"
      ],
      "lines": [
-      134
+      145
+     ]
+    },
+    {
+     "t": "Terraform tools and zips",
+     "do": "Only with IAC_TOOL=terraform: pinned Terraform and Terragrunt, reproducible zips of the two helper functions and the migration image tag.",
+     "steps": [
+      "Setup Terraform and Terragrunt",
+      "Package the helper functions"
+     ],
+     "lines": [
+      151,
+      160
      ]
     }
    ]
@@ -813,7 +825,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      142
+      177
      ]
     },
     {
@@ -823,7 +835,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      142
+      177
      ]
     },
     {
@@ -833,7 +845,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      142
+      177
      ]
     },
     {
@@ -843,7 +855,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      142
+      177
      ]
     },
     {
@@ -853,7 +865,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      142
+      177
      ]
     }
    ]
@@ -867,12 +879,14 @@ const DATA = {
    "tasks": [
     {
      "t": "Foundation change set",
-     "do": "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped.",
+     "do": "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time; a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
      "steps": [
-      "Deploy"
+      "Deploy",
+      "Terraform foundation units"
      ],
      "lines": [
-      161
+      196,
+      213
      ]
     },
     {
@@ -882,17 +896,21 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      161
+      196
      ]
     },
     {
      "t": "NAT on",
-     "do": "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway.",
+     "do": "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway. With terraform, the application secret first gets its value when it has none.",
      "steps": [
-      "Deploy"
+      "Deploy",
+      "First value of the application secret",
+      "NAT on, image push and migration"
      ],
      "lines": [
-      161
+      196,
+      228,
+      239
      ]
     },
     {
@@ -902,7 +920,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      161
+      196
      ]
     },
     {
@@ -912,17 +930,19 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      161
+      196
      ]
     },
     {
      "t": "App change set",
-     "do": "App root change set with the masked foundation outputs as typed parameters, guard, execute.",
+     "do": "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services and ingestion, with the same plan check.",
      "steps": [
-      "Deploy"
+      "Deploy",
+      "Terraform app units"
      ],
      "lines": [
-      161
+      196,
+      246
      ]
     },
     {
@@ -932,7 +952,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      161
+      196
      ]
     },
     {
@@ -943,7 +963,7 @@ const DATA = {
      ],
      "if": "mode is deploy",
      "lines": [
-      178
+      260
      ]
     },
     {
@@ -954,7 +974,7 @@ const DATA = {
      ],
      "if": "environment is dev and mode is deploy",
      "lines": [
-      187
+      272
      ]
     }
    ]
@@ -983,7 +1003,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      53
+      57
      ]
     },
     {
@@ -993,7 +1013,7 @@ const DATA = {
       "Validate the request"
      ],
      "lines": [
-      56
+      60
      ]
     },
     {
@@ -1004,8 +1024,8 @@ const DATA = {
       "Install script dependencies"
      ],
      "lines": [
-      76,
-      82
+      80,
+      86
      ]
     },
     {
@@ -1015,7 +1035,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      90
+      94
      ]
     }
    ]
@@ -1034,7 +1054,7 @@ const DATA = {
       "Plan or destroy"
      ],
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1045,7 +1065,7 @@ const DATA = {
      ],
      "if": "mode is plan",
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1056,7 +1076,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1067,7 +1087,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1078,7 +1098,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1089,7 +1109,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1100,7 +1120,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      103
+      107
      ]
     },
     {
@@ -1111,7 +1131,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      115
+      119
      ]
     }
    ]

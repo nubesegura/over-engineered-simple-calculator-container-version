@@ -147,7 +147,7 @@ def test_every_check_passes_on_a_ready_dev_account(world: World, aws_tree: Path)
     assert "ALB-LOGS-OFF" in report.warnings[0]
 
 
-@pytest.mark.parametrize("value", ["terraform", "Terraform", "x"])
+@pytest.mark.parametrize("value", ["Terraform", "x"])
 def test_iac_tool_other_than_cloudformation_fails_without_echoing_it(world: World, aws_tree: Path, value: str) -> None:
     report = run(world, aws_tree, environ=good_environ(IAC_TOOL=value))
     assert any("IAC_TOOL must be cloudformation" in f for f in report.failures)
@@ -157,6 +157,14 @@ def test_iac_tool_other_than_cloudformation_fails_without_echoing_it(world: Worl
 @pytest.mark.parametrize("value", ["", "cloudformation"])
 def test_iac_tool_unset_or_cloudformation_passes(world: World, aws_tree: Path, value: str) -> None:
     assert run(world, aws_tree, environ=good_environ(IAC_TOOL=value)).failures == []
+
+
+def test_terraform_passes_in_dev_without_the_name_check_and_fails_in_prod(world: World, aws_tree: Path) -> None:
+    environ = good_environ(IAC_TOOL="terraform")
+    report = run(world, aws_tree, environ=environ)
+    assert report.failures == []
+    assert "reserved names" not in report.passed
+    assert any("dev only" in f for f in run(world, aws_tree, env="prod", environ=environ).failures)
 
 
 @pytest.mark.parametrize("name", ["ROLE_ARN", "AWS_ACCOUNT_ID"])

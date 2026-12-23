@@ -46,7 +46,11 @@ jobs:
       - name: Reject an unsupported IaC selector
         run: |
           if [ "$IAC_TOOL" != "cloudformation" ]; then
-            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default."
+            if [ "$IAC_TOOL" = "terraform" ]; then
+              echo "::error::Destroy DEV does not support terraform yet: nothing was destroyed."
+            else
+              echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default."
+            fi
             exit 1
           fi
 

@@ -65,6 +65,7 @@ from iac_common import (
     error_code,
     make_client_factory,
     print_line,
+    read_json_object,
     read_registry,
     redact,
     require_environment,
@@ -571,6 +572,46 @@ def _wait_task_stopped(ecs: Any, cluster: str, task_arn: str, sleep: Sleep) -> d
     raise ScriptError("timed out waiting for the migration task")
 
 
+# CloudFormation output key -> (unit, Terraform output[, map key]) on the Terraform path (R1.1).
+TERRAFORM_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "NatSchedulerFunctionName": ("nat-scheduler", "function_name"),
+    "VpcId": ("network", "vpc_id"),
+    "PrivateSubnetIds": ("cluster", "migrate_subnet_ids"),
+    "JobSecurityGroupId": ("cluster", "migrate_security_group_id"),
+    "ClusterArn": ("cluster", "cluster_arn"),
+    "MigrateTaskDefinitionArn": ("cluster", "migrate_task_definition_arn"),
+    **{image.repository_output: ("registry", "repository_urls", image.name) for image in images.IMAGES},
+}
+
+
+def terraform_outputs(folder: Path, sources: Mapping[str, tuple[str, ...]], masker: Masker) -> dict[str, str]:
+    """`terragrunt output -json` files (<unit>.json) read under the stack output keys, masked before use (S1)."""
+    values: dict[str, str] = {}
+    for key, (unit, name, *item) in sources.items():
+        try:
+            value = read_json_object(folder / f"{unit}.json", "unit outputs")[name]["value"]
+            value = value[item[0]] if item else value
+        except (KeyError, TypeError) as exc:
+            raise ScriptError(f"the {unit} unit lacks the output {name}") from exc
+        values[key] = ",".join(value) if isinstance(value, list) else str(value)
+    masker.mask_outputs(values)
+    return values
+
+
+def after_foundation(
+    folder: Path, environ: Mapping[str, str], factory: ClientFactory, runner: Runner, sleep: Sleep, masker: Masker,
+    aws_root: Path,
+) -> None:  # fmt: skip
+    """Terraform path (dev only), between the foundation and the app units: NAT on, image push, migration."""
+    region = str(environment_entry(read_registry(aws_root), "dev")["region"])
+    outputs = terraform_outputs(folder, TERRAFORM_OUTPUTS, masker)
+    nat_on(factory("lambda", region), factory("ec2", region), outputs, sleep, print_line)
+    images.push("dev", outputs, environ=environ, factory=factory, runner=runner, masker=masker, emit=print_line,
+                aws_root=aws_root)  # fmt: skip
+    run_id = environ.get("GITHUB_RUN_ID", "").strip() or "local"
+    run_migration(factory("ecs", region), outputs, run_id, sleep, masker, print_line)
+
+
 # --------------------------------------------------------------------------------------------------
 # Stack policies (prod) and their dev rehearsal
 # --------------------------------------------------------------------------------------------------
@@ -858,6 +899,7 @@ def main(
     modes = deploy_parser.add_mutually_exclusive_group()
     modes.add_argument("--review-only", action="store_true", help="create, check and delete the change sets")
     modes.add_argument("--evidence", action="store_true", help="like --review-only, plus count lines for the record")
+    modes.add_argument("--tf-outputs", type=Path, help="Terraform path: only NAT on, image push and migration")
     rehearsal = commands.add_parser(
         "check-nested-policy", help="dev rehearsal of the prod nested stack policies (restores allow-all)"
     )
@@ -870,6 +912,12 @@ def main(
             check_nested_policy(
                 args.env, factory=factory or make_client_factory(), emit=print_line, masker=masker, aws_root=aws_root
             )
+            return 0
+        if args.tf_outputs:
+            if args.env != "dev":
+                raise ScriptError("the Terraform path exists for dev only")
+            clients = factory or make_client_factory()
+            after_foundation(args.tf_outputs, variables, clients, runner, sleep, masker, aws_root)
             return 0
         mode = "review-only" if args.review_only else "evidence" if args.evidence else "deploy"
         result = deploy(
