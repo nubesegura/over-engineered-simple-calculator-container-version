@@ -345,7 +345,7 @@ def ds(
         a.update(outcome="failed", failAt=rf[0], note=rf[1])
         b.update(outcome="skipped", note="Skipped: the request checks failed.")
     else:
-        b["skip"] = [2, 3, 4, 5, 6, 7] if mode == "plan" else [1]
+        b["skip"] = [2, 3, 4, 5, 6, 7, 8] if mode == "plan" else [1, 7]
         if xnote:
             b["note"] = xnote
         if xf:
@@ -402,7 +402,7 @@ ds(
     "Everything was deleted, but tagged resources, a NAT gateway or an Elastic IP remain after 4 passes.",
     "Red; the leftovers are listed in the log by type only. Keys and secrets pending deletion are labelled, not counted.",
     "destroy",
-    xf=(7, "post_destroy_check.py exits 1 (or 2 when a read fails)."),
+    xf=(8, "post_destroy_check.py exits 1 (or 2 when a read fails)."),
 )
 
 # ====================================================================== security-scan

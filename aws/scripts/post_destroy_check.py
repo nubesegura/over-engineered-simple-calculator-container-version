@@ -5,8 +5,8 @@
    a NAT gateway in State=deleted stays visible for about an hour): a gateway that is pending, available or
    deleting and any Elastic IP of the repository is a leftover.
 2. Every other resource the Resource Groups Tagging API lists with the `repo-name` (and `env-type`) tags. A
-   listed resource that is gone or only a tombstone (INACTIVE ECS items) does not count; KMS keys and secrets
-   pending deletion are labelled, not counted.
+   listed resource that is gone or a tombstone (INACTIVE or stopped ECS items, deleted EC2 resources) does not count;
+   KMS keys and secrets pending deletion are labelled, not counted.
 
 The baseline log bucket is never read or changed (no S3 call), the output holds no account id, ARN, or secret,
 and `IAC_TOOL` is not read. Only list and describe calls are made.
@@ -42,6 +42,18 @@ DIRECT_KINDS = ("natgateway", "elastic-ip")  # looked up directly, so the taggin
 MAX_LISTED = 60
 ABSENT_CODES = frozenset({"NotFoundException", "ResourceNotFoundException", "ClusterNotFoundException"})
 ECS_TOMBSTONES = frozenset({"INACTIVE", "DELETE_IN_PROGRESS"})
+# EC2 resource type of an ARN -> (describe call, key of its answer, id filter). The tagging index keeps deleted
+# resources; an id filter answers an empty list for one that is gone. A type not listed here counts.
+EC2_LOOKUPS = {
+    "network-interface": ("describe_network_interfaces", "NetworkInterfaces", "network-interface-id"),
+    "vpc": ("describe_vpcs", "Vpcs", "vpc-id"),
+    "subnet": ("describe_subnets", "Subnets", "subnet-id"),
+    "security-group": ("describe_security_groups", "SecurityGroups", "group-id"),
+    "security-group-rule": ("describe_security_group_rules", "SecurityGroupRules", "security-group-rule-id"),
+    "route-table": ("describe_route_tables", "RouteTables", "route-table-id"),
+    "internet-gateway": ("describe_internet_gateways", "InternetGateways", "internet-gateway-id"),
+    "vpc-endpoint": ("describe_vpc_endpoints", "VpcEndpoints", "vpc-endpoint-id"),
+}
 
 
 @dataclass
@@ -72,9 +84,24 @@ def _ecs_status(ecs: Any, arn: str, resource: str) -> bool:
         found = ecs.describe_clusters(clusters=[arn]).get("clusters", [])
     elif kind == "service":
         found = ecs.describe_services(cluster=name.split("/")[0], services=[arn]).get("services", [])
+    elif kind == "task":
+        tasks = ecs.describe_tasks(cluster=name.split("/")[0], tasks=[arn]).get("tasks", [])
+        return not tasks or str(tasks[0].get("lastStatus")) == "STOPPED"
     else:
         return False
     return not found or str(found[0]["status"]) in ECS_TOMBSTONES
+
+
+def _ec2_exists(ec2: Any, resource: str) -> bool:
+    """False only when EC2 says the resource is gone; any other error propagates."""
+    kind, _, identifier = resource.partition("/")
+    if kind not in EC2_LOOKUPS:
+        return True
+    method, key, name = EC2_LOOKUPS[kind]
+    items = getattr(ec2, method)(Filters=[{"Name": name, "Values": [identifier]}])[key]
+    if kind == "vpc-endpoint":
+        items = [i for i in items if str(i.get("State", "")).lower() != "deleted"]
+    return bool(items)
 
 
 def _classify(arn: str, factory: ClientFactory, region: str) -> str:
@@ -92,6 +119,8 @@ def _classify(arn: str, factory: ClientFactory, region: str) -> str:
             )
         if service == "ecs":
             return "stale" if _ecs_status(factory("ecs", region), arn, resource) else "left"
+        if service == "ec2" and not _ec2_exists(factory("ec2", region), resource):
+            return "stale"
     except ClientError as exc:
         if _absent(exc):
             return "stale"

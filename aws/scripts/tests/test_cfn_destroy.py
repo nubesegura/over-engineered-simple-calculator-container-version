@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +190,12 @@ class DestroyWorld:
 
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
+
+
+@pytest.fixture(autouse=True)
+def noon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The command line refuses a destroy in the morning window; the tests must not depend on the time of day."""
+    monkeypatch.setattr(cfn_destroy, "_now", lambda: datetime(2026, 12, 23, 17, tzinfo=UTC))
 
 
 @pytest.fixture
@@ -502,3 +509,28 @@ def test_the_summary_goes_to_the_step_summary_file(world: DestroyWorld, tmp_path
     )
     assert code == 0
     assert "plan" in summary.read_text(encoding="utf-8").lower()
+
+
+# Panama is UTC-5 all year: the window 07:00-08:20 is 12:00-13:20 UTC.
+@pytest.mark.parametrize(
+    ("hour", "minute", "mode", "code"),
+    [
+        (11, 59, "destroy", 0),
+        (12, 0, "destroy", 1),
+        (13, 19, "destroy", 1),
+        (13, 20, "destroy", 0),
+        (13, 0, "plan", 0),
+    ],
+)
+def test_destroy_is_refused_around_the_morning_nat_schedule(
+    world: DestroyWorld, hour: int, minute: int, mode: str, code: int
+) -> None:
+    result = cfn_destroy.main(
+        ["--env", "dev", "--mode", mode],
+        environ={"AWS_REGION": "us-east-2"},
+        factory=world.factory,
+        sleep=world.sleep,
+        clock=lambda: datetime(2026, 12, 23, hour, minute, tzinfo=UTC),
+    )
+    assert result == code
+    assert (writes(world) == []) == (code == 1 or mode == "plan")

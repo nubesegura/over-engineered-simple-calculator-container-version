@@ -1,4 +1,4 @@
-"""Terraform path of dev (tasks 5.1 and 5.2): selector, plan check, mock gating and the steps between the units."""
+"""Terraform path of dev: selector, plan checks, mock gating, the steps between the units and the destroy."""
 
 from __future__ import annotations
 
@@ -6,13 +6,16 @@ import json
 import os
 import re
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 import yaml
+from test_cfn_destroy import DestroyWorld
 from test_smoke_test import ALB, GOOD_OPTIONS, GOOD_POST, ScriptedCurl
 
 import cfn_deploy
+import cfn_destroy
 import images
 import smoke_test
 from deploy_world import World
@@ -29,7 +32,8 @@ CHECK = ROOT / ".github" / "actions" / "tf-units" / "check.jq"
         ("deploy", "terraform", "prod", 1),
         ("deploy", "other", "dev", 1),
         ("destroy-dev", "cloudformation", "dev", 0),
-        ("destroy-dev", "terraform", "dev", 1),
+        ("destroy-dev", "terraform", "dev", 0),
+        ("destroy-dev", "other", "dev", 1),
     ],
 )
 def test_the_first_step_refuses_an_unsupported_selector(workflow: str, tool: str, target: str, code: int) -> None:
@@ -84,6 +88,83 @@ def test_mock_outputs_reach_a_plan_only_when_asked() -> None:
         if allowed:
             assert 'get_env("TG_ALLOW_MOCKS", "false") == "true"' in text, unit
             assert ': ["init", "validate"]' in text, unit
+
+
+def test_destroy_turns_the_nat_off_first_and_runs_the_units_in_reverse() -> None:
+    workflows = ROOT / ".github" / "workflows"
+    deploy, destroy = (
+        yaml.safe_load((workflows / f"{name}.yml").read_text(encoding="utf-8")) for name in ("deploy", "destroy-dev")
+    )
+    applied = f"{deploy['env']['TF_FOUNDATION_UNITS']} {deploy['env']['TF_APP_UNITS']}".split()
+    halves = [destroy["env"][f"TF_DESTROY_{half}_UNITS"] for half in ("FIRST", "LAST")]
+    assert " ".join(halves).split() == applied[::-1]
+    names = [step.get("name", "") for step in destroy["jobs"]["destroy"]["steps"]]
+    order = ["front check and NAT off"]
+    for half in ("first units", "last units", "final steps"):
+        order.append(f"renew the credentials for the {half}")
+        order.append("deregister task definitions" if half == "final steps" else f"plan or destroy the {half}")
+    positions = [next(i for i, name in enumerate(names) if part in name) for part in order]
+    assert positions == sorted(positions)
+    verdicts = subprocess.run(  # noqa: S603
+        ["jq", "-r", "--argjson", "destroy", "true", "-f", str(CHECK)],  # noqa: S607
+        input=json.dumps(
+            {
+                "format_version": "1.2",
+                "resource_changes": [
+                    {"address": f"a.{i}", "type": "a", "change": {"actions": actions}}
+                    for i, actions in enumerate((["delete"], ["update"], ["delete", "create"]))
+                ],
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert [line.startswith("BLOCKED ") for line in verdicts.stdout.splitlines()] == [False, True, True]
+
+
+class TaskDefinitions:
+    """One ACTIVE revision per family until it is deregistered."""
+
+    def __init__(self) -> None:
+        self.gone: list[str] = []
+
+    def list_task_definitions(self, familyPrefix: str, status: str) -> dict[str, list[str]]:  # noqa: N803
+        return {"taskDefinitionArns": [] if familyPrefix in self.gone else [familyPrefix]}
+
+    def deregister_task_definition(self, taskDefinition: str) -> None:  # noqa: N803
+        self.gone.append(taskDefinition)
+
+
+def test_the_terraform_destroy_steps_around_the_units(tmp_path: Path) -> None:
+    for unit, name, value in (("network", "vpc_id", "vpc-0fake0001"), ("nat-scheduler", "function_name", "fake-fn-1")):
+        (tmp_path / f"{unit}.json").write_text(json.dumps({name: {"value": value}}), encoding="utf-8")
+    world, ecs = DestroyWorld(), TaskDefinitions()
+    lines: list[str] = []
+    world.factory.clients["ecs"] = ecs
+    arguments = ["--env", "dev", "--mode", "destroy", "--tf-outputs", str(tmp_path)]
+
+    def run(*extra: str) -> int:
+        return cfn_destroy.main(
+            [*arguments, *extra],
+            environ={"AWS_REGION": "us-east-2"},
+            factory=world.factory,
+            sleep=world.sleep,
+            emit=lines.append,
+            clock=lambda: datetime(2026, 12, 23, 17, tzinfo=UTC),  # noon in Panama
+        )
+
+    assert run() == 0
+    assert world.events == ["nat_off", "nat_deleted"]
+    assert "NAT Elastic IP released" in lines
+    assert run("--after-units") == 0
+    assert len(ecs.gone) == len(images.IMAGES)
+    assert "ecst-useast2-oecalc-ecs-migrate-dev" in ecs.gone
+
+    # Without the switch function a live gateway stops the run before any unit is destroyed.
+    (tmp_path / "nat-scheduler.json").write_text("{}", encoding="utf-8")
+    world.ec2.nats, world.ec2.stopping = [{"NatGatewayId": "nat-0fake2", "State": "available"}], False
+    assert run() == 1
 
 
 def test_the_unit_outputs_drive_nat_push_migration_and_smoke_test(

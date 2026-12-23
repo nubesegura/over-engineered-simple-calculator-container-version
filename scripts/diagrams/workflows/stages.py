@@ -159,9 +159,9 @@ stages = {
     "a_iac": stage(
         "aws-ci.yml",
         "iac",
-        "AWS Terraform reference",
+        "AWS Terraform",
         "ubuntu-latest, 20 min; " + GATE,
-        "Offline checks of the Terraform and Terragrunt reference in aws/terraform. It is never deployed: CloudFormation is the deployment path.",
+        "Offline checks of the Terraform and Terragrunt code in aws/terraform, the second deployment path of dev.",
         [
             task(
                 "Check out, set up Python", "Gets the code and Python 3.14 for the pin check.", PY
@@ -193,14 +193,14 @@ stages = {
                 "Block source pins",
             ),
             task(
-                "Validate modules and components",
+                "Validate components",
                 "terraform init -backend=false and validate on a clean copy of each one.",
-                "Terraform Validate (every module and component)",
+                "Terraform Validate (every component)",
             ),
             task(
                 "Run TFLint",
-                "tflint --recursive over aws/terraform/modules and components.",
-                "TFLint (every module and component)",
+                "tflint --recursive over aws/terraform/components.",
+                "TFLint (every component)",
             ),
         ],
     ),
@@ -449,7 +449,7 @@ stages = {
         [
             task(
                 "Reject other IaC selector",
-                "IAC_TOOL must be unset or cloudformation.",
+                "IAC_TOOL must be unset, cloudformation or terraform.",
                 "Reject an unsupported IaC selector",
             ),
             task("Check out", "Gets the code.", "Checkout Repository"),
@@ -460,8 +460,8 @@ stages = {
             ),
             task(
                 "Python and script deps",
-                "Python 3.14 and the hash-locked runtime pins.",
-                ["Setup Python", "Install script dependencies"],
+                "Python 3.14 and the hash-locked runtime pins; with terraform, the pinned Terraform and Terragrunt.",
+                ["Setup Python", "Install script dependencies", "Setup Terraform and Terragrunt"],
             ),
             task(
                 "Front checks",
@@ -517,6 +517,22 @@ stages = {
                 "Dev secrets left pending deletion are deleted without recovery so the next window can reuse the names.",
                 "Plan or destroy",
                 "mode is destroy",
+            ),
+            task(
+                "Terraform path",
+                "Only with IAC_TOOL=terraform, instead of the tasks above: NAT off, destroy plans that may only delete, units in reverse order in two halves with renewed credentials, task definitions deregistered, pending secrets freed. Mode plan only lists.",
+                [
+                    "Terraform: placeholder inputs of the destroy plans",
+                    "Terraform: read the outputs for the NAT switch",
+                    "Terraform: front check and NAT off",
+                    "Terraform: renew the credentials for the first units",
+                    "Terraform: plan or destroy the first units",
+                    "Terraform: renew the credentials for the last units",
+                    "Terraform: plan or destroy the last units",
+                    "Terraform: renew the credentials for the final steps",
+                    "Terraform: deregister task definitions and delete pending secrets",
+                ],
+                "IAC_TOOL is terraform",
             ),
             task(
                 "Nothing left behind",

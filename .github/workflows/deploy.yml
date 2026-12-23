@@ -36,9 +36,8 @@ permissions:
 env:
   PYTHON_VERSION: "3.14"
   # Terraform path (dev): units in apply order; NAT on, image push and migration run between the two lists.
-  # The alarms unit is left out until its shared block exists (task 4.1): add it at the end of TF_APP_UNITS.
   TF_FOUNDATION_UNITS: network security nat-scheduler registry storage database db-rotation cluster cache
-  TF_APP_UNITS: edge services ingestion
+  TF_APP_UNITS: edge services ingestion alarms
 
 jobs:
   deploy:

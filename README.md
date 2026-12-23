@@ -23,8 +23,9 @@ and serves the API.
 - A NAT gateway that a scheduler removes from 22:00 to 08:00 (Panama time) to save cost.
 
 The infrastructure is deployed with CloudFormation from two root stacks per environment (foundation, then application) by
-GitHub Actions workflows; every change set passes a guard against unexpected replacements. The Terraform tree is an offline
-validated reference without the cache. See [technical documentation](docs/technical.md#delivery) and
+GitHub Actions workflows; every change set passes a guard against unexpected replacements. Terraform with Terragrunt
+(`aws/terraform/`, cache included) is a second deployment path for `dev` only; the
+[resource mapping](docs/iac-resource-mapping.md) relates both definitions. See [technical documentation](docs/technical.md#delivery) and
 [ADR 0008](docs/adr/0008-two-root-cloudformation-deployment.md).
 
 Diagrams: [layers](docs/architect_layers.png), [components](docs/architect_components.png), [architecture scenarios](docs/architecture-scenarios.html), [workflows animation](docs/workflows-flow-animation.html), [security groups](docs/security-groups-flow.html) and [HTTP status codes](docs/http-status-codes-flow-animation.html).
@@ -42,7 +43,7 @@ The API answers on `/api/v1` (shared by every backend) and `/api/ecs/v1` (its ow
 | `aws/src/scheduler/`, `aws/src/rotation/` | Lambda functions: NAT scheduler and database credential rotation |
 | `aws/cloudformation/` | Root templates (`root-foundation.yaml`, `root-app.yaml`), nested templates, stack registry and parameter files per environment |
 | `aws/scripts/` | Deploy, destroy, change set guard, image and smoke test scripts, with their tests |
-| `aws/terraform/` | Terraform modules and Terragrunt environments (offline reference, no cache module) |
+| `aws/terraform/` | Terraform components and Terragrunt units of `dev`, on the shared module blocks |
 | `.github/workflows/` | CI, security scan, custom rules scan, deploy and destroy workflows |
 | `azure/` | Placeholder for a future Azure port |
 | `scripts/` | Diagram builders, CI helper scripts and their tests |
@@ -62,5 +63,5 @@ pytest            # PostgreSQL tests run when TEST_DATABASE_URL is set
 Deploy scripts and templates: from `aws/scripts`, `ruff check . && ruff format --check .`, `mypy .` and `pytest`; from the
 repository root `cfn-lint` on the templates.
 
-Terraform reference: `terraform fmt -check -recursive`, `terragrunt hcl fmt --check` (from `aws/terraform/environments/`),
-`terraform validate` per module and `tflint`.
+Terraform: `terraform fmt -check -recursive`, `terragrunt hcl fmt --check` (from `aws/terraform/environments/`),
+`terraform validate` per component and `tflint`.

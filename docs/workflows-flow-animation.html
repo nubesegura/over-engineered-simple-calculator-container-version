@@ -418,9 +418,9 @@ const DATA = {
   "a_iac": {
    "file": "aws-ci.yml",
    "job": "iac",
-   "name": "AWS Terraform reference",
+   "name": "AWS Terraform",
    "meta": "ubuntu-latest, 20 min; runs unless the repository variable RUN_CI_ON_GITHUB is 'false' (a manual deploy ignores the switch)",
-   "summary": "Offline checks of the Terraform and Terragrunt reference in aws/terraform. It is never deployed: CloudFormation is the deployment path.",
+   "summary": "Offline checks of the Terraform and Terragrunt code in aws/terraform, the second deployment path of dev.",
    "tasks": [
     {
      "t": "Check out, set up Python",
@@ -495,10 +495,10 @@ const DATA = {
      ]
     },
     {
-     "t": "Validate modules and components",
+     "t": "Validate components",
      "do": "terraform init -backend=false and validate on a clean copy of each one.",
      "steps": [
-      "Terraform Validate (every module and component)"
+      "Terraform Validate (every component)"
      ],
      "lines": [
       182
@@ -506,9 +506,9 @@ const DATA = {
     },
     {
      "t": "Run TFLint",
-     "do": "tflint --recursive over aws/terraform/modules and components.",
+     "do": "tflint --recursive over aws/terraform/components.",
      "steps": [
-      "TFLint (every module and component)"
+      "TFLint (every component)"
      ],
      "lines": [
       198
@@ -531,8 +531,8 @@ const DATA = {
       "Setup Python"
      ],
      "lines": [
-      212,
-      215
+      211,
+      214
      ]
     },
     {
@@ -542,7 +542,7 @@ const DATA = {
       "Install Pinned Tools"
      ],
      "lines": [
-      220
+      219
      ]
     },
     {
@@ -552,7 +552,7 @@ const DATA = {
       "cfn-lint"
      ],
      "lines": [
-      235
+      234
      ]
     },
     {
@@ -562,7 +562,7 @@ const DATA = {
       "SAM Validate (lint)"
      ],
      "lines": [
-      241
+      240
      ]
     },
     {
@@ -572,7 +572,7 @@ const DATA = {
       "Checkov"
      ],
      "lines": [
-      253
+      252
      ]
     },
     {
@@ -582,7 +582,7 @@ const DATA = {
       "Parameter files tag repo-name with the repository name"
      ],
      "lines": [
-      257
+      256
      ]
     }
    ]
@@ -601,7 +601,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      285
+      284
      ]
     },
     {
@@ -611,7 +611,7 @@ const DATA = {
       "No identifiers"
      ],
      "lines": [
-      288
+      287
      ]
     }
    ]
@@ -631,8 +631,8 @@ const DATA = {
       "Setup Python"
      ],
      "lines": [
-      300,
-      303
+      299,
+      302
      ]
     },
     {
@@ -642,7 +642,7 @@ const DATA = {
       "Install Dependencies"
      ],
      "lines": [
-      312
+      311
      ]
     },
     {
@@ -652,7 +652,7 @@ const DATA = {
       "Ruff (lint and format)"
      ],
      "lines": [
-      315
+      314
      ]
     },
     {
@@ -662,7 +662,7 @@ const DATA = {
       "Mypy (strict)"
      ],
      "lines": [
-      320
+      319
      ]
     },
     {
@@ -672,7 +672,7 @@ const DATA = {
       "Pytest (scripts and template tests, coverage >= 85%)"
      ],
      "lines": [
-      323
+      322
      ]
     }
    ]
@@ -720,7 +720,7 @@ const DATA = {
       "Reject an unsupported IaC selector"
      ],
      "lines": [
-      63
+      62
      ]
     },
     {
@@ -730,7 +730,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      72
+      71
      ]
     },
     {
@@ -740,7 +740,7 @@ const DATA = {
       "Validate the branch and the mode"
      ],
      "lines": [
-      75
+      74
      ]
     },
     {
@@ -751,8 +751,8 @@ const DATA = {
       "Install script dependencies"
      ],
      "lines": [
-      108,
-      114
+      107,
+      113
      ]
     },
     {
@@ -762,7 +762,7 @@ const DATA = {
       "Setup SAM CLI"
      ],
      "lines": [
-      122
+      121
      ]
     },
     {
@@ -773,8 +773,8 @@ const DATA = {
       "Set up Docker Buildx"
      ],
      "lines": [
-      131,
-      136
+      130,
+      135
      ]
     },
     {
@@ -784,7 +784,7 @@ const DATA = {
       "Build functions and templates"
      ],
      "lines": [
-      139
+      138
      ]
     },
     {
@@ -794,7 +794,7 @@ const DATA = {
       "Build images"
      ],
      "lines": [
-      145
+      144
      ]
     },
     {
@@ -805,8 +805,8 @@ const DATA = {
       "Package the helper functions"
      ],
      "lines": [
-      151,
-      160
+      150,
+      159
      ]
     }
    ]
@@ -825,7 +825,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      177
+      176
      ]
     },
     {
@@ -835,7 +835,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      177
+      176
      ]
     },
     {
@@ -845,7 +845,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      177
+      176
      ]
     },
     {
@@ -855,7 +855,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      177
+      176
      ]
     },
     {
@@ -865,7 +865,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      177
+      176
      ]
     }
    ]
@@ -885,8 +885,8 @@ const DATA = {
       "Terraform foundation units"
      ],
      "lines": [
-      196,
-      213
+      195,
+      212
      ]
     },
     {
@@ -896,7 +896,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      196
+      195
      ]
     },
     {
@@ -908,9 +908,9 @@ const DATA = {
       "NAT on, image push and migration"
      ],
      "lines": [
-      196,
-      228,
-      239
+      195,
+      227,
+      238
      ]
     },
     {
@@ -920,7 +920,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      196
+      195
      ]
     },
     {
@@ -930,7 +930,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      196
+      195
      ]
     },
     {
@@ -941,8 +941,8 @@ const DATA = {
       "Terraform app units"
      ],
      "lines": [
-      196,
-      246
+      195,
+      245
      ]
     },
     {
@@ -952,7 +952,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      196
+      195
      ]
     },
     {
@@ -963,7 +963,7 @@ const DATA = {
      ],
      "if": "mode is deploy",
      "lines": [
-      260
+      259
      ]
     },
     {
@@ -974,7 +974,7 @@ const DATA = {
      ],
      "if": "environment is dev and mode is deploy",
      "lines": [
-      272
+      271
      ]
     }
    ]
@@ -988,12 +988,12 @@ const DATA = {
    "tasks": [
     {
      "t": "Reject other IaC selector",
-     "do": "IAC_TOOL must be unset or cloudformation.",
+     "do": "IAC_TOOL must be unset, cloudformation or terraform.",
      "steps": [
       "Reject an unsupported IaC selector"
      ],
      "lines": [
-      46
+      51
      ]
     },
     {
@@ -1003,7 +1003,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      57
+      58
      ]
     },
     {
@@ -1013,19 +1013,21 @@ const DATA = {
       "Validate the request"
      ],
      "lines": [
-      60
+      61
      ]
     },
     {
      "t": "Python and script deps",
-     "do": "Python 3.14 and the hash-locked runtime pins.",
+     "do": "Python 3.14 and the hash-locked runtime pins; with terraform, the pinned Terraform and Terragrunt.",
      "steps": [
       "Setup Python",
-      "Install script dependencies"
+      "Install script dependencies",
+      "Setup Terraform and Terragrunt"
      ],
      "lines": [
-      80,
-      86
+      81,
+      87,
+      93
      ]
     },
     {
@@ -1035,7 +1037,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      94
+      102
      ]
     }
    ]
@@ -1054,7 +1056,7 @@ const DATA = {
       "Plan or destroy"
      ],
      "lines": [
-      107
+      115
      ]
     },
     {
@@ -1065,7 +1067,7 @@ const DATA = {
      ],
      "if": "mode is plan",
      "lines": [
-      107
+      115
      ]
     },
     {
@@ -1076,7 +1078,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      107
+      115
      ]
     },
     {
@@ -1087,7 +1089,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      107
+      115
      ]
     },
     {
@@ -1098,7 +1100,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      107
+      115
      ]
     },
     {
@@ -1109,7 +1111,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      107
+      115
      ]
     },
     {
@@ -1120,7 +1122,34 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      107
+      115
+     ]
+    },
+    {
+     "t": "Terraform path",
+     "do": "Only with IAC_TOOL=terraform, instead of the tasks above: NAT off, destroy plans that may only delete, units in reverse order in two halves with renewed credentials, task definitions deregistered, pending secrets freed. Mode plan only lists.",
+     "steps": [
+      "Terraform: placeholder inputs of the destroy plans",
+      "Terraform: read the outputs for the NAT switch",
+      "Terraform: front check and NAT off",
+      "Terraform: renew the credentials for the first units",
+      "Terraform: plan or destroy the first units",
+      "Terraform: renew the credentials for the last units",
+      "Terraform: plan or destroy the last units",
+      "Terraform: renew the credentials for the final steps",
+      "Terraform: deregister task definitions and delete pending secrets"
+     ],
+     "if": "IAC_TOOL is terraform",
+     "lines": [
+      129,
+      141,
+      150,
+      158,
+      168,
+      178,
+      188,
+      198,
+      208
      ]
     },
     {
@@ -1131,7 +1160,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      119
+      217
      ]
     }
    ]
@@ -3396,7 +3425,8 @@ const DATA = {
       4,
       5,
       6,
-      7
+      7,
+      8
      ],
      "note": "cfn_destroy.py --mode plan runs only the read-only weight check and prints the plan."
     }
@@ -3434,7 +3464,8 @@ const DATA = {
      ],
      "via": "destroy-dev.yml",
      "skip": [
-      1
+      1,
+      7
      ]
     }
    ]
@@ -3510,7 +3541,8 @@ const DATA = {
      ],
      "via": "destroy-dev.yml",
      "skip": [
-      1
+      1,
+      7
      ],
      "outcome": "failed",
      "failAt": 0,
@@ -3550,10 +3582,11 @@ const DATA = {
      ],
      "via": "destroy-dev.yml",
      "skip": [
-      1
+      1,
+      7
      ],
      "outcome": "failed",
-     "failAt": 7,
+     "failAt": 8,
      "note": "post_destroy_check.py exits 1 (or 2 when a read fails)."
     }
    ]

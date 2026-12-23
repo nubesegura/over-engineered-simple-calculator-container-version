@@ -3,7 +3,7 @@ description: Installs the pinned Terraform, Terragrunt and (optionally) TFLint v
 
 inputs:
   terraform-version:
-    description: Terraform version (must satisfy required_version in modules/*/versions.tf)
+    description: Terraform version (must satisfy required_version in components/*/versions.tf)
     required: true
   terragrunt-version:
     description: Terragrunt version (without the leading "v")

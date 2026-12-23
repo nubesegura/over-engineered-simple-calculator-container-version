@@ -1,7 +1,7 @@
 name: AWS CI
 
 # Isolated CI quality gate for AWS assets (Python application and Lambda packages, CloudFormation and SAM
-# templates, Terraform and Terragrunt reference, deployment script tests). Offline: no AWS credentials.
+# templates, Terraform and Terragrunt, deployment script tests). Offline: no AWS credentials.
 # Pull requests reach it through ci.yml, and the deploy workflows reach it through ci.yml too
 # (workflow_call); it has no push trigger of its own, so a push is gated only by the deploy workflow.
 on:
@@ -179,14 +179,14 @@ jobs:
       - name: Block source pins
         run: python aws/scripts/block_pins.py
 
-      - name: Terraform Validate (every module and component)
+      - name: Terraform Validate (every component)
         run: |
           set -euo pipefail
-          # Each module is validated in a clean copy, without its lock file, so the working tree stays untouched.
-          work="$RUNNER_TEMP/terraform-modules"
+          # Each component is validated in a clean copy, without its lock file, so the working tree stays untouched.
+          work="$RUNNER_TEMP/terraform-components"
           rm -rf "$work"
           mkdir -p "$work"
-          for module in aws/terraform/modules/*/ aws/terraform/components/*/; do
+          for module in aws/terraform/components/*/; do
             name="$(basename "$module")"
             echo "Validating $name"
             mkdir "$work/$name"
@@ -195,10 +195,9 @@ jobs:
             terraform -chdir="$work/$name" validate
           done
 
-      - name: TFLint (every module and component)
+      - name: TFLint (every component)
         run: |
           set -euo pipefail
-          tflint --recursive --chdir aws/terraform/modules
           tflint --recursive --chdir aws/terraform/components
 
   # Offline: no AWS credentials. Tools are pinned and hash-locked; checkov reads the skips declared in each

@@ -470,3 +470,7 @@ def test_main_rejects_an_unknown_environment_with_code_two(world: World, aws_tre
 
 def test_main_help_returns_zero(world: World, aws_tree: Path) -> None:
     assert main_run(world, aws_tree, ["--help"], {})() == 0
+
+
+def test_the_terraform_path_does_not_report_the_alb_logs_as_off(world: World, aws_tree: Path) -> None:
+    assert run(world, aws_tree, environ=good_environ(IAC_TOOL="terraform")).warnings == []

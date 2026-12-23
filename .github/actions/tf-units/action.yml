@@ -1,7 +1,8 @@
 name: Terraform units (plan, check, apply)
 description: >-
   For each unit, in the given order: saved Terragrunt plan, check of the plan JSON (check.jq) and, in mode deploy,
-  apply of exactly that plan and read of its outputs into $RUNNER_TEMP/tf/outputs. Never `run --all`. Tool output
+  apply of exactly that plan and read of its outputs into $RUNNER_TEMP/tf/outputs. The destroy modes use destroy
+  plans, which may only delete; mode outputs only reads the outputs. Never `run --all`. Tool output
   goes to files; only action, address and type of each change and the masked error lines reach the public log.
   Needs AWS credentials, Terraform, Terragrunt and the environment the unit files read.
 
@@ -10,7 +11,9 @@ inputs:
     description: Unit names under aws/terraform/environments/dev, space separated, in apply order
     required: true
   mode:
-    description: "deploy, or review-only (mock outputs allowed for missing dependencies, nothing applied)"
+    description: >-
+      deploy; review-only (mock outputs allowed for missing dependencies, nothing applied); destroy (saved destroy
+      plans, applied); destroy-plan (nothing applied); outputs (only reads the outputs)
     required: true
 
 runs:
@@ -26,10 +29,15 @@ runs:
       run: |
         set -euo pipefail
         umask 077
+        destroy=false
+        plan_flags=()
+        export TG_ALLOW_MOCKS=false
         case "$MODE" in
-          deploy) export TG_ALLOW_MOCKS=false ;;
+          deploy | outputs) ;;
           review-only) export TG_ALLOW_MOCKS=true ;;
-          *) echo "::error::Mode must be deploy or review-only"; exit 1 ;;
+          # A unit already destroyed still has to be planned on a second run, its dependencies may have no outputs.
+          destroy | destroy-plan) destroy=true; plan_flags=(-destroy); export TG_ALLOW_MOCKS=true ;;
+          *) echo "::error::Unknown mode"; exit 1 ;;
         esac
         work="$RUNNER_TEMP/tf"
         mkdir -p "$work/outputs"
@@ -61,15 +69,24 @@ runs:
         for unit in $UNITS; do
           plan="$work/$unit.tfplan"
           log="$work/$unit.log"
-          tg plan -input=false -no-color -out="$plan" > "$log" 2>&1 || fail "the plan"
+          if [ "$MODE" = "outputs" ]; then
+            if ! tg output -json > "$work/outputs/$unit.json" 2> "$log"; then
+              # A unit whose dependency is gone cannot be read; the NAT step refuses a live gateway anyway.
+              [ "$unit" != "network" ] || fail "the output read"
+              echo "{}" > "$work/outputs/$unit.json"
+              echo "::warning::no outputs read for the $unit unit"
+            fi
+            continue
+          fi
+          tg plan -input=false -no-color "${plan_flags[@]}" -out="$plan" > "$log" 2>&1 || fail "the plan"
           tg show -json "$plan" > "$plan.json" 2> "$log" || fail "the plan rendering"
           [ -s "$plan.json" ] || fail "the plan rendering"
-          jq -r -f "$CHECK" "$plan.json" > "$work/$unit.changes" 2> "$log" || fail "the plan check"
+          jq -r --argjson destroy "$destroy" -f "$CHECK" "$plan.json" > "$work/$unit.changes" 2> "$log" || fail "the plan check"
           changes=$(sed -E "$hide" "$work/$unit.changes")
           title="$unit ($MODE)"
           printf '%s\n' "$title" "${changes:-no changes}" | tee -a "$GITHUB_STEP_SUMMARY"
           if grep -q '^BLOCKED ' "$work/$unit.changes"; then
-            echo "::error::The plan of the $unit unit deletes, replaces or forgets a resource (BLOCKED lines); nothing of it was applied"
+            echo "::error::The plan of the $unit unit has a change that is not allowed (BLOCKED lines); nothing of it was applied"
             exit 1
           fi
           if [ "$MODE" = "deploy" ]; then
@@ -85,6 +102,10 @@ runs:
             fi
             tg apply -input=false -no-color "$plan" > "$log" 2>&1 || fail "the apply"
             tg output -json > "$work/outputs/$unit.json" 2> "$log" || fail "the output read"
+          fi
+          # Nothing to destroy, nothing to apply.
+          if [ "$MODE" = "destroy" ] && [ -s "$work/$unit.changes" ]; then
+            tg apply -input=false -no-color "$plan" > "$log" 2>&1 || fail "the destroy"
           fi
           rm -f "$plan" "$plan.json"
         done
