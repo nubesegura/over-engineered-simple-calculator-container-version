@@ -3,7 +3,7 @@
   "repository": "over-engineered-simple-calculator-container-version",
   "artifactsBucketParameter": "/addons/org/sam-artifacts/bucket-name",
   "artifactsPrefixPattern": "{repository}/{env}",
-  "albAccessLogsBucketParameter": null,
+  "albAccessLogsBucketParameter": "/addons/org/elb-logs/bucket-name",
   "roots": {
     "foundation": {
       "template": "templates/root-foundation.yaml",

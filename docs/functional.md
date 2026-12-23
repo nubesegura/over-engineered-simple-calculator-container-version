@@ -1,6 +1,6 @@
 # Functional documentation
 
-The container version of the calculator is a backend that implements the shared API contract. The web page calls the API host name of its environment with the Cognito ID token; which backend answers is decided only by the Route 53 weights kept in the shared-resources repository. The history of this backend starts empty. At the time of writing this backend is not running: `dev` was destroyed on 2026-12-21 and `prod` was never deployed, so the weights send all traffic to `sls`.
+The container version of the calculator is a backend that implements the shared API contract. The web page calls the API host name of its environment with the Cognito ID token; which backend answers is decided only by the Route 53 weights kept in the shared-resources repository. The history of this backend starts empty. At the time of writing this backend runs in `dev`, where API traffic has not been moved to it, and `prod` was never deployed.
 
 ## API
 
@@ -50,7 +50,7 @@ Route 53 weights decide the backend (for example `sls` 100 and `ecs` 0, or the r
 
 - Alerts: an SNS email on infrastructure errors, failed ingestion tasks, failed secret rotation and the alarms listed in [architecture.md](architecture.md) (unhealthy service, CPU, 5XX of the load balancer or the targets, database storage, connections and CPU).
 - Night window: the NAT gateway is removed from 22:00 to 08:00 (Panama time). While it is down, tasks cannot reach ECR, Secrets Manager, SNS or CloudWatch Logs: running services keep answering, but a new task, a new database connection after a credential rotation, an email alert or an ingestion run can fail or wait until 08:00.
-- Credentials: the services use a limited database user whose secret rotates every 3 days between 09:00 and 17:00 (Panama time).
+- Credentials: the services use a limited database user whose secret is designed to rotate every 3 days between 09:00 and 17:00 (Panama time). In the current `dev` deployment (Terraform) this rotation is off: the application secret does not rotate today.
 
 ## Retirement of the test deployment
 
@@ -58,5 +58,5 @@ Do the steps in this order.
 
 1. In the shared-resources repository set the weights back to `sls` (100) and `ecs` (0) and deploy it; confirm the web page works against `sls`. Never destroy a backend that still receives traffic.
 2. Optional: take a manual database snapshot if the data matters (`prod` takes a final snapshot by itself; `dev` does not).
-3. Dev: run the Destroy DEV workflow in mode `plan`, then `destroy` with the repository name typed. It refuses while the `ecs` weight is above 0, switches the NAT off, empties the ingestion bucket, deletes the app root stack and then the foundation root stack, and checks that no NAT gateway, Elastic IP or tagged resource is left. Prod has no destroy workflow: delete the app root stack, then the foundation root stack by hand after lifting termination protection and the stack policies; retained resources (key, ingestion bucket, application secret) are removed by hand when no longer needed.
+3. Dev: run the Destroy DEV workflow in mode `plan`, then `destroy` with the repository name typed. It refuses while the `ecs` weight is above 0, switches the NAT off, removes the infrastructure (the Terraform units in reverse order, or the app and then the foundation root stack; see [technical documentation](technical.md#destroy-dev)) and checks that no NAT gateway, Elastic IP or tagged resource is left. The Terraform destroy has not been run yet. Prod has no destroy workflow: delete the app root stack, then the foundation root stack by hand after lifting termination protection and the stack policies; retained resources (key, ingestion bucket, application secret) are removed by hand when no longer needed.
 4. The KMS key stays pending deletion for 7 days (`dev`) or 30 days (`prod`).

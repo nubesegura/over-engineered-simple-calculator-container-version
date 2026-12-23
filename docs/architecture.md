@@ -2,7 +2,7 @@
 
 Diagrams: [layers](architect_layers.png) (logical layers) and [components](architect_components.png) (AWS components); interactive pages: [architecture scenarios](architecture-scenarios.html), [workflows animation](workflows-flow-animation.html), [security groups](security-groups-flow.html) and [HTTP status codes](http-status-codes-flow-animation.html).
 
-Status: the inventory below is the as-built CloudFormation definition, whose `dev` deployment (2026-12-17) was destroyed on 2026-12-21; `dev` now runs these units deployed with Terraform: network, security, nat-scheduler, storage, database, cache and db-rotation. The registry, cluster, edge, services, ingestion and alarms units are written in Terraform too. `prod` was never deployed, so the `prod` columns come from the templates and parameter file, not from a running environment.
+Status: `dev` runs the 13 Terragrunt units of `aws/terraform/environments/dev/`, the alarms included, deployed by the Deploy DEV workflow. The CloudFormation definition was deployed to `dev` on 2026-12-17 and destroyed on 2026-12-21; it remains the definition of `prod`, which was never deployed, so the `prod` columns come from the templates and parameter file, not from a running environment. The cache and an authenticated request have not been verified on the Terraform deployment.
 
 ## Contracts with the other repositories
 
@@ -19,6 +19,8 @@ Status: the inventory below is the as-built CloudFormation definition, whose `de
 See [ADR 0006](adr/0006-route-53-weights-owned-by-shared-resources.md).
 
 ## Resource inventory
+
+The tables list the resources by CloudFormation stack and logical id. The Terraform units create the same resources with the same names in `dev`; the [resource mapping](iac-resource-mapping.md) relates them one by one and [Terraform and Terragrunt units](#terraform-and-terragrunt-units-dev) lists what differs.
 
 Naming convention: `<acronym>-useast2-oecalc-ecs[-<descriptor>]-<env>` (log groups use `lg`; Lambda log groups keep `/aws/lambda/<function>`), where `useast2` is the Region without dashes, `oecalc` the context, `ecs` the backend segment and `<env>` is `dev` or `prod`. The SSM contract names keep their fixed form. Account-dependent values use placeholders (`<account-id>`). Every stack and taggable resource carries the five mandatory tags (`team-owner`, `project-name`, `app-name`, `repo-name`, `env-type`) from `aws/cloudformation/parameters/<env>-us-east-2.json`. Every IAM role carries the baseline permissions boundary `iamp-useast2-baseline-boundary-org` (parameter `PermissionsBoundaryName`).
 
@@ -53,7 +55,7 @@ Templates: `aws/cloudformation/templates/` (environment-agnostic, no `Fn::ForEac
 | database | `SubnetGroup`, `ParameterGroup` | `AWS::RDS::DBSubnetGroup`, `AWS::RDS::DBParameterGroup` | `dbsg-useast2-oecalc-ecs-<env>`, `dbpg-useast2-oecalc-ecs-<env>` | Private subnets; `rds.force_ssl=1` (family postgres17) | dev, prod |
 | database | `DbInstanceDev` / `DbInstanceProd` (one per environment by condition) | `AWS::RDS::DBInstance` | `rds-useast2-oecalc-ecs-<env>` | PostgreSQL 17, `db.t4g.micro`, Single-AZ, gp3 20 GB, encrypted, master password managed by RDS in Secrets Manager | backups 1 d dev / 15 d prod; deletion protection, final snapshot and log exports in prod |
 | database | `PostgresqlLogGroup`, `UpgradeLogGroup`, `MasterSecretRotation` | `AWS::Logs::LogGroup`, `AWS::SecretsManager::RotationSchedule` | `/aws/rds/instance/rds-useast2-oecalc-ecs-prod/{postgresql,upgrade}` | Engine logs (prod); master secret rotation every 3 days | log groups prod only |
-| rotation | `AppSecret`, `AppSecretPolicy`, `AppSecretRotation` | `AWS::SecretsManager::Secret`, `ResourcePolicy`, `RotationSchedule` | `sm-useast2-oecalc-ecs-app-<env>` | Limited application user credentials (first password set by the migration task), alternating users, every 3 days, no immediate rotation on create | dev, prod; retained on stack deletion in prod |
+| rotation | `AppSecret`, `AppSecretPolicy`, `AppSecretRotation` | `AWS::SecretsManager::Secret`, `ResourcePolicy`, `RotationSchedule` | `sm-useast2-oecalc-ecs-app-<env>` | Limited application user credentials (first password set by the migration task), alternating users, every 3 days, no immediate rotation on create | dev, prod; retained on stack deletion in prod. Terraform `dev` creates no rotation schedule today |
 | rotation | `RotationFunction`, `FunctionRole`, `FunctionLogGroup`, `SecretsManagerPermission`, `ErrorsAlarm`, `RotationFailedRule` | `AWS::Serverless::Function` (python3.14, arm64, private subnets), `AWS::IAM::Role`, `AWS::Logs::LogGroup`, `AWS::Lambda::Permission`, `AWS::CloudWatch::Alarm`, `AWS::Events::Rule` | `fnc-useast2-oecalc-ecs-db-rotation-<env>`, `iamr-useast2-oecalc-ecs-db-rotation-fnc-<env>`, `alrm-useast2-oecalc-ecs-db-rotation-errors-<env>`, `evr-useast2-oecalc-ecs-db-rotation-failed-<env>` | Rotation of the application secret; runs in the private subnets with the jobs security group | dev, prod |
 | cluster | `Cluster` | `AWS::ECS::Cluster` | `ecsc-useast2-oecalc-ecs-<env>` | Fargate cluster | Container Insights prod only |
 | cluster | `MigrateTaskDefinition`, `MigrateExecRole`, `MigrateTaskRole`, `MigrateLogGroup`, `MasterSecretPolicy` | `AWS::ECS::TaskDefinition`, `AWS::IAM::Role` (2), `AWS::Logs::LogGroup`, `AWS::SecretsManager::ResourcePolicy` | `ecst-useast2-oecalc-ecs-migrate-<env>`, `iamr-useast2-oecalc-ecs-migrate-{exec,task}-<env>`, `lg-useast2-oecalc-ecs-migrate-<env>` | One-off schema migration run by the deploy flow before the app stack (reads the master and application secrets); image tag `migrate-<content hash>` | dev, prod |
@@ -63,7 +65,7 @@ Templates: `aws/cloudformation/templates/` (environment-agnostic, no `Fn::ForEac
 
 | Nested stack | Resource (logical id) | CloudFormation type | Name (pattern) | Purpose | dev vs prod |
 |---|---|---|---|---|---|
-| edge | `LoadBalancer` | `AWS::ElasticLoadBalancingV2::LoadBalancer` | `alb-useast2-oecalc-ecs-api-<env>` | Internet-facing, IPv4, invalid headers dropped; access logs to the account log bucket when the parameter `AlbAccessLogsBucketSsmName` names its SSM parameter (prefix `<repository>/<env>`) | deletion protection prod only |
+| edge | `LoadBalancer` | `AWS::ElasticLoadBalancingV2::LoadBalancer` | `alb-useast2-oecalc-ecs-api-<env>` | Internet-facing, IPv4, invalid headers dropped; access logs to the account log bucket, whose name is read from SSM `/addons/org/elb-logs/bucket-name` (prefix `<repository>/<env>`); on in both definitions | deletion protection prod only |
 | edge | `HttpsListener`, `HttpListener` | `AWS::ElasticLoadBalancingV2::Listener` | - | 443 with `ELBSecurityPolicy-TLS13-1-2-2021-06` and the certificate from `/oecalc/<env>/api-certificate-arn`, default 404; 80 redirects with 301 | dev, prod |
 | edge | 5 target groups | `AWS::ElasticLoadBalancingV2::TargetGroup` | `tg-useast2-oecalc-ecs-{add,sub,mul,div,hist}-<env>` | HTTPS to the tasks, HTTPS health checks | dev, prod |
 | edge | 10 listener rules (`PreflightRule<Svc>`, `TokenRule<Svc>`) | `AWS::ElasticLoadBalancingV2::ListenerRule` | - | OPTIONS forwarded without a token; every other method passes `jwt-validation` of the Cognito ID token (`aud`, `token_use`) before forward | dev, prod |
@@ -90,43 +92,41 @@ The foundation root publishes outputs; the deploy script reads them after the fo
 | `IngestBucketName`, `IngestBucketArn` | `String` | ingestion |
 | `MigrateTaskDefinitionArn`, `NatSchedulerFunctionName`, `DefaultSecurityGroupId` | - | deploy script only |
 
-### Terraform reference
+### Terraform and Terragrunt units (dev)
 
-`aws/terraform/` holds components and Terragrunt units for the same infrastructure. It started as an offline reference ([ADR 0009](adr/0009-terraform-offline-reference.md)); for `dev` it is being replaced by the units described below, which are applied. Every component is checked by format, validate and lint.
+`aws/terraform/` is the deployment path of `dev` ([ADR 0009](adr/0009-terraform-offline-reference.md), [ADR 0010](adr/0010-blocks-components-and-units.md)); `prod` stays on CloudFormation. Each of the 13 units calls a component of this repository, and each component calls blocks of `nubesegura/nubesegura-terraform-modules` pinned with `?ref=vX.Y.Z` (tags and commits in `aws/terraform/block-pins.txt`). Names, sizes, tags and policy statements are the `dev` values of the tables above. State: account state bucket (SSM `/addons/org/tfstate/bucket-name`), one state per unit under `over-engineered-simple-calculator-container-version/dev/<unit>/`, with S3 locking.
 
-### Delta 2026-12-22: Terraform + Terragrunt units for dev (planned)
-
-The `network`, `security`, `nat-scheduler`, `storage`, `database`, `db-rotation` and `cache` units are built; `registry`, `cluster`, `edge`, `services`, `ingestion` and `alarms` are written in Terraform. The earlier offline tree is replaced by 13 Terragrunt units for `dev` only (prod stays on CloudFormation). Each unit calls a component of this repository; each component calls blocks of the shared modules repository `nubesegura/nubesegura-terraform-modules` pinned with `?ref=vX.Y.Z`. Names, sizes, tags and policy statements are the dev values of the table above (built from `context`, region code and environment); only the tool mechanics differ (list below). State: account state bucket (SSM `/addons/org/tfstate/bucket-name`), prefix `over-engineered-simple-calculator-container-version/dev/<unit>/`. "v0.1.0" = first shared release (the nine sls blocks); "G1-G4" = the container block groups; "+m" = a backward-compatible minor of a v0.1.0 block. The minors of kms-key, sns-topic, sqs-queue and lambda-function (VPC and dead-letter inputs included) are requested with G1, because units 2, 3 and 7 need them in Stages 1 and 2 (owner decision pending); the eventbridge-rule minor comes with G3.
-
-| Unit (apply order) | Replaces nested stack | Terraform resources (dev) | Block used |
+| Unit (apply order) | Replaces nested stack | Terraform resources (dev) | Blocks used |
 |---|---|---|---|
-| network (1) | network | `aws_vpc`, `aws_subnet` x4, `aws_internet_gateway`, `aws_route_table` x2 (no inline routes), `aws_route` x1 (public default), `aws_route_table_association` x4, `aws_vpc_endpoint` (S3 gateway), `aws_eip` (NAT), `aws_default_security_group` (no rules); `aws_security_group` x4 (alb, svc, job, db) with one `aws_vpc_security_group_{ingress,egress}_rule` per rule | vpc (G1); security-group (G1) x4 |
-| security (2) | security | `aws_kms_key`, `aws_kms_alias`, `aws_sns_topic`, `aws_sns_topic_policy`, `aws_sns_topic_subscription` (when the e-mail is set), `aws_sqs_queue`, `aws_sqs_queue_policy`, `aws_cloudwatch_metric_alarm` (DLQ not empty) | kms-key, sns-topic, sqs-queue (v0.1.0+m) |
-| nat-scheduler (3) | scheduler | `aws_lambda_function`, `aws_iam_role` + `aws_iam_role_policy`, `aws_cloudwatch_log_group`, `aws_cloudwatch_metric_alarm` (errors); `aws_scheduler_schedule` x2, `aws_iam_role` + policy (schedules). NAT gateway and private default route: created at run time by the function, outside the state | lambda-function (v0.1.0+m); nat-scheduler (G1: schedules, schedule role, NAT statements) |
-| registry (4) | registry | `aws_ecr_repository` x7, `aws_ecr_lifecycle_policy` x7 | ecr-repository (G3) x7 |
-| storage (5) | storage | `aws_s3_bucket` + `_versioning`, `_server_side_encryption_configuration`, `_public_access_block`, `_ownership_controls`, `_lifecycle_configuration`, `_notification` (EventBridge), `_policy` | s3-bucket (G2) |
-| database (6) | database | `aws_db_subnet_group`, `aws_db_parameter_group`, `aws_db_instance` (managed master secret), `aws_secretsmanager_secret_rotation` (master, managed, no function) | rds-postgres (G2) |
-| db-rotation (7) | rotation | `aws_secretsmanager_secret`, `aws_secretsmanager_secret_version` (write-only initial value), `aws_secretsmanager_secret_policy`, `aws_secretsmanager_secret_rotation`; `aws_lambda_function` (private subnets) + role, policy, log group, errors alarm; `aws_lambda_permission` (Secrets Manager); `aws_cloudwatch_event_rule` + `_target` (rotation failed) | secretsmanager-secret (G2); lambda-function (v0.1.0+m, VPC); eventbridge-rule (v0.1.0+m); the permission is a plain resource |
-| cluster (8) | cluster | `aws_ecs_cluster`, migrate `aws_ecs_task_definition` + exec and task roles, policies, log group; `aws_secretsmanager_secret_policy` (master secret) | ecs-cluster, ecs-task (G3); master secret policy plain resource |
-| cache (9) | cache | `aws_elasticache_subnet_group`, `aws_elasticache_replication_group`, `aws_security_group` (cache) + ingress rule, egress rule 6379 on the services group | elasticache-redis (G2); security-group (G1); the services-group rule is a plain resource |
-| edge (10) | edge | `aws_lb`, `aws_lb_listener` x2, `aws_lb_target_group` x5, `aws_lb_listener_rule` x10 (5 preflight, 5 `jwt_validation`), `aws_ssm_parameter` x2 (contract) | alb (G3); the two contract parameters are plain resources |
-| services (11) | services | per service x5: `aws_cloudwatch_log_group`, 2 `aws_iam_role` + inline policies, `aws_ecs_task_definition`, `aws_ecs_service` | ecs-task, ecs-service (G3) x5 |
-| ingestion (12) | ingestion | ingest `aws_ecs_task_definition` + exec and task roles, policies, log group; rule role + policy; `aws_cloudwatch_event_rule` + `_target` x2 (ingest to ECS RunTask; task failed to SNS) | ecs-task (G3); eventbridge-rule (v0.1.0+m) x2; the rule role is a plain resource |
-| alarms (13) | alarms | `aws_cloudwatch_metric_alarm` x21 | cloudwatch-alarm (G4) |
+| network (1) | network | `aws_vpc`, `aws_subnet` x4, `aws_internet_gateway`, `aws_route_table` x2, `aws_route` (public default), `aws_route_table_association` x4, `aws_vpc_endpoint` (S3 gateway), `aws_eip` (NAT), `aws_default_security_group` (no rules); `aws_security_group` x4 (alb, svc, job, db) with one rule resource per rule | vpc, security-group x4 |
+| security (2) | security | `aws_kms_key`, `aws_kms_alias`, `aws_sns_topic`, `aws_sns_topic_policy`, `aws_sns_topic_subscription`, `aws_sqs_queue`, `aws_sqs_queue_policy`, `aws_cloudwatch_metric_alarm` (dead-letter queue not empty) | kms-key, sns-topic, sqs-queue |
+| nat-scheduler (3) | scheduler | `aws_lambda_function`, its role, policy, log group and errors alarm; `aws_scheduler_schedule` x2 with their role. The NAT gateway and the private default route are created at run time by the function, outside the state | lambda-function, nat-scheduler |
+| registry (4) | registry | `aws_ecr_repository` x7, `aws_ecr_lifecycle_policy` x7 | ecr-repository x7 |
+| storage (5) | storage | `aws_s3_bucket` with versioning, encryption, public access block, ownership, lifecycle, notification and policy | s3-bucket |
+| database (6) | database | `aws_db_subnet_group`, `aws_db_parameter_group`, `aws_db_instance` (managed master secret), `aws_secretsmanager_secret_rotation` (master) | rds-postgres |
+| db-rotation (7) | rotation | `aws_secretsmanager_secret` and its policy (no rotation schedule and no secret version); `aws_lambda_function` (private subnets) with role, policy, log group and errors alarm; `aws_lambda_permission`; rotation failed rule and target | secretsmanager-secret, lambda-function, eventbridge-rule |
+| cluster (8) | cluster | `aws_ecs_cluster`, migrate task definition with its roles, policies and log group; `aws_secretsmanager_secret_policy` (master secret) | ecs-cluster, ecs-task |
+| cache (9) | cache | `aws_elasticache_subnet_group`, `aws_elasticache_replication_group`, cache security group and ingress rule, egress rule 6379 on the services group | elasticache-redis, security-group |
+| edge (10) | edge | `aws_lb`, listeners x2, target groups x5, listener rules x10, `aws_ssm_parameter` x2 (contract) | alb |
+| services (11) | services | per service x5: log group, 2 roles with inline policies, task definition, ECS service | ecs-task, ecs-service x5 |
+| ingestion (12) | ingestion | ingest task definition with its roles, policies and log group; rule role; two rules with targets (ingest to ECS RunTask; task failed to SNS) | ecs-task, eventbridge-rule x2 |
+| alarms (13) | alarms | `aws_cloudwatch_metric_alarm` x21 | cloudwatch-alarm |
 
-Units 1-9 are the foundation (NAT on, image push and migration follow), 10-13 the app, as the two roots. Values pass only through Terragrunt `dependency` blocks. Not created on this path (prod only): flow logs, engine log groups, web ACL association, X-Ray. Every taggable resource gets the five tags from the provider `default_tags`; ECS services propagate them to their tasks; listener rules and schedules take no tags.
+Units 1 to 9 are the foundation and 10 to 13 the app, as the two root stacks. Between the two groups the workflow writes the first value of the application secret, switches the NAT on, pushes the images and runs the migration task. Values pass between units only through Terragrunt `dependency` blocks. Not created on this path (prod only): flow logs, engine log groups, web ACL association, X-Ray. Every taggable resource gets the five tags from the provider `default_tags`; ECS services propagate them to their tasks; listener rules and schedules take no tags.
 
-Accepted tool differences:
-1. Root and nested stacks, logical ids and stack outputs become units, resource addresses, Terragrunt outputs and `dependency` blocks; no `aws:cloudformation:*` tags; the five mandatory tags come from the provider `default_tags`.
-2. Sub-properties that Terraform models as separate resources: inline IAM policies, ECR lifecycle policies, S3 bucket settings, security group rules, internet gateway attachment.
-3. The loopback egress placeholder of the database and cache groups is not created: Terraform removes the default allow-all egress itself; the effective rules are the same (no egress).
-4. The default security group is emptied by `aws_default_security_group` in the network unit, not by a pipeline step (deviation VPC-DEFAULT-SG-PIPELINE does not apply to this path).
-5. Dev/prod logical pairs by condition (key, alias, bucket, secret, instance) become one resource with dev values; `DeletionPolicy` becomes attribute values (no final snapshot, `force_destroy`, `force_delete`, secret recovery window 0, key deletion window 7 days); no `prevent_destroy`.
-6. SAM packaging becomes a zip of the same `sam build` output uploaded to the artifacts bucket prefix; no SAM-generated resource exists in either path.
-7. The application secret's first value comes from an ephemeral random password and a write-only argument instead of `GenerateSecretString`; no value in state.
-8. Task definitions: a new revision is a replacement (`skip_destroy`, old revisions stay ACTIVE) instead of an in-place update.
-9. The change-set guard and its master secret policy entry (GUARD-POLICY-REPLACE) are replaced by the plan check: the secret ARN is known at plan time, so no spurious replacement exists.
-10. EventBridge has its own statement in the key policy, because it cannot publish to an encrypted topic through the shared one. The usage statement is named `KeyUsageByAccountPrincipals` by the shared block (`KeyUsageViaServices` in CloudFormation), with the same actions and conditions.
+Differences between the two definitions:
+
+1. Root and nested stacks, logical ids and stack outputs become units, resource addresses, Terragrunt outputs and `dependency` blocks; there are no `aws:cloudformation:*` tags.
+2. Some sub-properties are separate resources in Terraform: inline IAM policies, ECR lifecycle policies, S3 bucket settings, security group rules, internet gateway attachment.
+3. The loopback egress rule of the database and cache groups is not created; the effective rules are the same (no egress).
+4. The default security group is emptied by `aws_default_security_group` in the network unit, not by a pipeline step.
+5. The dev and prod resource pairs by condition (key, alias, bucket, secret, instance) are one resource with the dev values; deletion policies become attributes (no final snapshot, `force_destroy`, `force_delete`, secret recovery window 0, key deletion window 7 days).
+6. SAM packaging becomes a zip of the same `sam build` output uploaded to the artifacts bucket; neither path creates a SAM-generated resource.
+7. Terraform manages no value of the application secret: `aws/scripts/secret_seed.py` writes the first one, only when the secret has no current value, so a rotated password is never overwritten.
+8. The application secret has no rotation schedule in Terraform `dev` (`rotation_enabled = false`): it does not rotate today. The master secret rotates every 3 days.
+9. A new task definition revision is a replacement (`skip_destroy`, old revisions stay ACTIVE).
+10. The change-set guard is replaced by a check of each saved plan: a delete, a replacement (task definitions excepted) or a removal from the state stops the run before that unit is applied.
+11. EventBridge has its own statement in the key policy (`EventBridgeToEncryptedTopics`). The usage statement is named `KeyUsageByAccountPrincipals` (`KeyUsageViaServices` in CloudFormation), with the same actions and conditions.
 
 ### Not created by this repository
 

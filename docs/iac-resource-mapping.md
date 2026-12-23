@@ -4,8 +4,8 @@ The AWS infrastructure of this repository is written twice: CloudFormation, with
 (`aws/cloudformation/`), and Terraform with Terragrunt (`aws/terraform/`). This page maps each Terraform resource to the
 CloudFormation resource or property that creates the same thing, so a change in one tool can be carried to the other.
 
-As [architecture.md](architecture.md) describes, `dev` is deployed with Terraform and Terragrunt, unit by unit, and `prod`
-is defined in CloudFormation and has not been deployed.
+As [architecture.md](architecture.md) describes, `dev` is deployed with Terraform and Terragrunt, unit by unit (13 units), and
+`prod` is defined in CloudFormation and has not been deployed.
 
 ## Units and stacks
 
@@ -135,7 +135,7 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `module.database` -> `aws_secretsmanager_secret_rotation.master` | `rds-postgres` | `MasterSecretRotation` (`AWS::SecretsManager::RotationSchedule`) | 1:1 |
 | `module.secret` -> `aws_secretsmanager_secret.this` | `secretsmanager-secret` | `AppSecretDev`, `AppSecretProd` (`AWS::SecretsManager::Secret`) | 1:1 |
 | `module.secret` -> `aws_secretsmanager_secret_policy.this` | `secretsmanager-secret` | `AppSecretPolicy` (`AWS::SecretsManager::ResourcePolicy`) | 1:1 |
-| `module.secret` -> `aws_secretsmanager_secret_rotation.this` (`rotation_enabled`) | `secretsmanager-secret` | `AppSecretRotation` (`AWS::SecretsManager::RotationSchedule`) | 1:1 |
+| `module.secret` -> `aws_secretsmanager_secret_rotation.this` (`rotation_enabled`) | `secretsmanager-secret` | `AppSecretRotation` (`AWS::SecretsManager::RotationSchedule`) | 1:1; not created in Terraform `dev` (`rotation_enabled = false`) |
 | `module.function` -> `aws_lambda_function.this` | `lambda-function` | `RotationFunction` (`AWS::Serverless::Function`) | SAM |
 | `module.function` -> `aws_iam_role.this`, `aws_iam_role_policy.this` | `lambda-function` | `FunctionRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
 | `module.function` -> `aws_cloudwatch_log_group.this` | `lambda-function` | `FunctionLogGroup` (`AWS::Logs::LogGroup`) | 1:1 |
@@ -171,7 +171,7 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `module.alb` -> `aws_wafv2_web_acl_association.this` (with a web ACL) | `alb` | `WebAclAssociation` (`AWS::WAFv2::WebACLAssociation`) | 1:1 |
 | `aws_ssm_parameter.dns_name`, `aws_ssm_parameter.hosted_zone_id` | component | `DnsNameParameter`, `HostedZoneIdParameter` (`AWS::SSM::Parameter`) | 1:1 |
 | `data.aws_ssm_parameter.certificate` | component | Parameter `ApiCertificateArn` of type `AWS::SSM::Parameter::Value<String>` | Reference |
-| `data.aws_ssm_parameter.access_logs_bucket` | component | Dynamic reference `{{resolve:ssm:...}}` | Reference |
+| `data.aws_ssm_parameter.access_logs_bucket` | component | Dynamic reference `{{resolve:ssm:...}}` to the name in `AlbAccessLogsBucketSsmName` | Reference |
 
 ### services and ingestion
 
@@ -205,18 +205,28 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 
 ## Inputs and outputs
 
-Names that differ only in case style (`kms_key_arn` / `KmsKeyArn`) are not listed.
+Names that differ only in case style (`kms_key_arn` / `KmsKeyArn`) are not listed. The table holds the main pairs whose names
+differ in more than that; it is not exhaustive.
 
 | Terraform input or output | CloudFormation parameter or output |
 |---|---|
 | `env_type`, `region_code` | `EnvironmentType`, `StrippedRegion` |
 | `instance_class`, `export_engine_logs` (database) | `InstanceClass`, `EnableDbLogExports` |
 | `memory_mb` (task definitions) | `TaskMemory` |
-| `desired_count` | `DesiredCount` of each service |
+| `cpu` (services, ingestion), `task_cpu` (cluster) | `TaskCpu` |
+| `task_port` (network, edge) | `ContainerPort`, `TaskPort` |
+| `db_host` | `DbEndpointAddress` |
+| `desired_count` | None: each service has the literal `DesiredCount: 1` |
+| `allocated_storage`, `backup_retention_days` (database) | `AllocatedStorageGb`, `DbBackupRetentionDays` |
+| `deletion_protection` (database, edge) | `DbDeletionProtection`, `AlbDeletionProtection` |
+| `node_type` (cache) | `CacheNodeType` |
+| `force_destroy` (storage), `force_delete` (registry) | `ForceDestroyData` |
+| `processed_retention_days`, `rejected_retention_days`, `reports_retention_days` (storage) | `IngestProcessedRetentionDays`, `IngestRejectedRetentionDays`, `IngestReportsRetentionDays` |
+| `off_schedule`, `on_schedule` (nat-scheduler) | `NatOffSchedule`, `NatOnSchedule` |
 | `alert_email` (`SUPPORT_EMAIL`) | `AlertEmail` |
 | `image_tag` in `cluster` (`MIGRATION_IMAGE_TAG`) | `MigrationImageTag` |
 | `artifact` (`TG_ARTIFACT_BUCKET` and the zip path) | `CodeUri`, packaged by `sam package` |
-| `access_logs_bucket_parameter`, `access_logs_prefix` | `AlbAccessLogsBucketSsmName`; prefix from `TagRepoName` and `EnvironmentType` |
+| `access_logs_bucket_parameter`, `access_logs_prefix` | `AlbAccessLogsBucketSsmName` (set by the deploy script from `albAccessLogsBucketParameter` in `stacks.json`); prefix from `TagRepoName` and `EnvironmentType` |
 | `address`, `identifier`, `master_secret_name` (database) | `EndpointAddress`, `InstanceIdentifier`, `MasterSecretNamePrefix` |
 | `repository_urls`, `repository_arns` | `RepositoryUri<Img>`, `RepositoryArnMigrate` |
 | `target_group_arns`, `dns_name` (edge) | `TargetGroupArn<Svc>`, `LoadBalancerDnsName` |
@@ -236,10 +246,22 @@ CloudFormation only:
 - `FlowLogGroup`, `FlowLogRole`, `FlowLog` (`AWS::Logs::LogGroup`, `AWS::IAM::Role`, `AWS::EC2::FlowLog`): prod only.
 - `GenerateSecretString` of the application secret: with Terraform, `aws/scripts/secret_seed.py` writes the first value.
 - Loopback egress rule of the database and cache groups: Terraform leaves those groups with no egress rule.
+- Protections of `prod`: retain and snapshot deletion policies, stack policies and termination protection. The Terraform tree
+  holds `dev` only.
 
 Terraform only:
 
 - `aws_default_security_group.this` and `terraform_data.rotation_function`: see the tables above.
+
+Different in `dev`:
+
+- Rotation of the application secret: CloudFormation always declares `AppSecretRotation`; Terraform `dev` sets
+  `rotation_enabled = false` in `env.hcl`, so no rotation schedule exists and the secret does not rotate today. The rotation of
+  the master secret is on in both.
+- Key policy: CloudFormation lists `events.amazonaws.com` inside the `AwsServiceProducers` statement, with an
+  `aws:SourceAccount` condition. Terraform gives it its own statement, `EventBridgeToEncryptedTopics`, without that condition.
+- Sid of the key usage statement: `KeyUsageViaServices` (CloudFormation) and `KeyUsageByAccountPrincipals` (the `kms-key`
+  block).
 
 Declared by a block and not created by this repository:
 

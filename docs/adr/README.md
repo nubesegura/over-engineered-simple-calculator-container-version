@@ -8,4 +8,5 @@
 - [0006 Route 53 weights owned by shared-resources](0006-route-53-weights-owned-by-shared-resources.md)
 - [0007 CloudFormation deployment, Terraform reference](0007-cloudformation-deploy-terraform-reference.md) (superseded by 0008 and 0009)
 - [0008 CloudFormation only, two root stacks, guarded change sets](0008-two-root-cloudformation-deployment.md)
-- [0009 Terraform kept as an offline validated reference](0009-terraform-offline-reference.md)
+- [0009 Terraform and Terragrunt deploy dev; started as an offline reference](0009-terraform-offline-reference.md)
+- [0010 Terraform in three layers: blocks, components and units](0010-blocks-components-and-units.md)
