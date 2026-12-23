@@ -58,6 +58,20 @@ locals {
   cache_snapshot_retention_days = 0
   cache_apply_immediately       = true
 
+  # --- Services and ingestion ---
+  # Fargate size of each service and ingest task, tasks per service and the only CORS origin.
+  task_cpu              = 256
+  task_memory_mb        = 512
+  service_desired_count = 1
+  web_origin            = "https://over-engineered-simple-calculator.dev.nube-segura.com"
+
+  # --- Cluster and edge ---
+  # The migration task uses task_cpu and task_memory_mb of the services section.
+  enable_container_insights = false
+  alb_deletion_protection   = false
+  # No web ACL in dev (only prod associates the shared one).
+  alb_allow_internet_without_web_acl = true
+
   # --- Observability ---
   log_retention_days = 14
 }

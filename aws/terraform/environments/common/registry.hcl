@@ -1,18 +1,16 @@
-# ECR repositories and lifecycle policies (row 17).
+# ECR repositories of the seven images.
 locals {
   env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
 }
 
 terraform {
-  source = "${get_repo_root()}/modules/registry"
+  source = "${get_repo_root()}/aws/terraform//components/registry"
 }
 
 dependency "security" {
   config_path = "../security"
   mock_outputs = {
-    kms_key_arn     = "arn:aws:kms:us-east-2:111122223333:key/mock-kms-key"
-    kms_key_alias   = "alias/mock-kms-key"
-    alert_topic_arn = "arn:aws:sns:us-east-2:111122223333:mock-topic"
+    kms_key_arn = "arn:aws:kms:us-east-2:111122223333:key/00000000-0000-0000-0000-000000000000"
   }
   mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
 }
