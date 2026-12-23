@@ -6,6 +6,7 @@ name: Deploy (reusable)
 # and variables and, for prod, the manual approval gate. The input mode is "deploy" (default), "review-only"
 # or "evidence" (dev only): the last two stop after the change sets and execute nothing.
 # IAC_TOOL picks the path: unset or cloudformation, or terraform (dev only; Terragrunt units, tf-units action).
+# DATA_STORE picks the data store of the terraform path: unset or postgres, or dynamodb (no database, rotation or cache).
 # No id-like value is written to GITHUB_OUTPUT, the step summary or annotations: the scripts mask what they read.
 on:
   workflow_call:
@@ -36,7 +37,10 @@ permissions:
 env:
   PYTHON_VERSION: "3.14"
   # Terraform path (dev): units in apply order; NAT on, image push and migration run between the two lists.
-  TF_FOUNDATION_UNITS: network security nat-scheduler registry storage database db-rotation cluster cache
+  # The PostgreSQL units exist only with DATA_STORE=postgres; the rotation schedule needs the migrated database user.
+  TF_FOUNDATION_UNITS: network security nat-scheduler registry storage history-store cluster
+  TF_POSTGRES_UNITS: database db-rotation cache
+  TF_MIGRATED_UNITS: db-rotation-schedule
   TF_APP_UNITS: edge services ingestion alarms
 
 jobs:
@@ -44,7 +48,7 @@ jobs:
     name: Deploy ${{ inputs.environment }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     # The only job with the OIDC token; the caller grants the same permission to this job only.
     permissions:
       id-token: write # Required for requesting the JWT for AWS OIDC
@@ -55,6 +59,7 @@ jobs:
       cancel-in-progress: false
     env:
       IAC_TOOL: ${{ vars.IAC_TOOL || 'cloudformation' }}
+      DATA_STORE: ${{ vars.DATA_STORE || 'postgres' }} # read by the unit files and cfn_deploy.py
       # The Cognito values (GitHub environment variables) and SUPPORT_EMAIL (secret) are set only on the
       # steps that read them, through env:, and are never printed.
     steps:
@@ -63,8 +68,10 @@ jobs:
         env:
           TARGET: ${{ inputs.environment }}
         run: |
-          if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL:$TARGET" != "terraform:dev" ]; then
-            echo "::error::Unsupported value for the IAC_TOOL variable. Use cloudformation (default), or terraform for dev only."
+          selection="$DATA_STORE:$IAC_TOOL:$TARGET"
+          if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL:$TARGET" != "terraform:dev" ] ||
+            { [ "$DATA_STORE" != "postgres" ] && [ "$selection" != "dynamodb:terraform:dev" ]; }; then
+            echo "::error::Unsupported value for the IAC_TOOL variable. Use cloudformation (default), or terraform for dev only. DATA_STORE is postgres (default), or dynamodb for dev with terraform."
             exit 1
           fi
 
@@ -209,6 +216,22 @@ jobs:
           python aws/scripts/cfn_deploy.py deploy --env "$TARGET" "${FLAGS[@]}"
 
       # Terraform path: plan, check and apply, one unit at a time. Mode review-only plans every unit and applies nothing.
+      # Units applied before the pipeline steps; a review plans every unit of the data store in one call.
+      - name: "Terraform: units of the data store"
+        if: ${{ env.IAC_TOOL == 'terraform' }}
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          first="$TF_FOUNDATION_UNITS"
+          migrated=""
+          if [ "$DATA_STORE" = "postgres" ]; then
+            first="$first $TF_POSTGRES_UNITS"
+            migrated="$TF_MIGRATED_UNITS"
+          fi
+          if [ "$MODE" != "deploy" ]; then first="$first $migrated $TF_APP_UNITS"; fi
+          echo "TF_FIRST_UNITS=$first" >> "$GITHUB_ENV"
+          echo "Data store: $DATA_STORE" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Terraform foundation units
         if: ${{ env.IAC_TOOL == 'terraform' }}
         uses: ./.github/actions/tf-units
@@ -218,14 +241,23 @@ jobs:
           COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
           COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
         with:
-          units: >-
-            ${{ inputs.mode == 'deploy' && env.TF_FOUNDATION_UNITS
-            || format('{0} {1}', env.TF_FOUNDATION_UNITS, env.TF_APP_UNITS) }}
+          units: ${{ env.TF_FIRST_UNITS }}
           mode: ${{ inputs.mode }}
+
+      # A session lasts one hour: it is renewed after the slow units, before the pipeline steps and the app units.
+      - name: "Terraform: renew the credentials"
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: gha-${{ inputs.environment }}-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
 
       # Writes only when the secret has no current value, so a rotated password is never overwritten (design 7.3b).
       - name: First value of the application secret
-        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' && env.DATA_STORE == 'postgres' }}
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: |
@@ -242,6 +274,18 @@ jobs:
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: python aws/scripts/cfn_deploy.py deploy --env dev --tf-outputs "$RUNNER_TEMP/tf/outputs"
 
+      - name: "Terraform: rotation schedule after the migration"
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' && env.DATA_STORE == 'postgres' }}
+        uses: ./.github/actions/tf-units
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          SUPPORT_EMAIL: ${{ secrets.SUPPORT_EMAIL }}
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
+        with:
+          units: ${{ env.TF_MIGRATED_UNITS }}
+          mode: ${{ inputs.mode }}
+
       - name: Terraform app units
         if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
         uses: ./.github/actions/tf-units
@@ -253,6 +297,59 @@ jobs:
         with:
           units: ${{ env.TF_APP_UNITS }}
           mode: ${{ inputs.mode }}
+
+      # The services do not wait in the apply, so this step proves the result: every service runs the task definition
+      # just applied (an automatic rollback fails), and one fixed row (year 2000) goes through the ingest task of the
+      # new revision. AWS messages go to a file; only the error code and operation reach the log.
+      - name: "Terraform: proof of the deployment"
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          exec 2> "$RUNNER_TEMP/proof.log"
+          trap 'grep -oE "An error occurred \([A-Za-z0-9]+\) when calling the [A-Za-z0-9]+ operation|Waiter [A-Za-z]+ failed" "$RUNNER_TEMP/proof.log" || true' EXIT
+          fail() { echo "::error::Proof of the deployment: $1"; exit 1; }
+          out() { jq -er "$2" "$RUNNER_TEMP/tf/outputs/$1.json"; }
+          cluster=$(out cluster .cluster_arn.value)
+          bucket=$(out storage .ingest_bucket_name.value)
+          echo "::add-mask::$bucket"
+
+          mapfile -t names < <(out services '.service_names.value[]')
+          aws ecs wait services-stable --cluster "$cluster" --services "${names[@]}" || fail "the services are not stable"
+          for key in $(out services '.service_names.value | keys[]'); do
+            want="COMPLETED $(out services ".task_definition_arns.value.$key")"
+            got=""
+            for _ in $(seq 20); do
+              got=$(aws ecs describe-services --cluster "$cluster" --services "$(out services ".service_names.value.$key")" \
+                --query "services[0].deployments[?status=='PRIMARY'] | [0].[rolloutState,taskDefinition]" --output text | tr '\t' ' ')
+              case "$got" in "IN_PROGRESS "*) sleep 15 ;; *) break ;; esac
+            done
+            [ "$got" = "$want" ] || fail "the $key service does not run the new task definition (rolled back?)"
+          done
+
+          want=$(out ingestion .task_definition_arn.value)
+          family=${want##*/}
+          name="deploy-proof-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf 'operation,operand_a,operand_b,occurred_at\nadd,1,1,2000-01-01T00:00:00Z\n' > "$RUNNER_TEMP/proof.csv"
+          aws s3 cp "$RUNNER_TEMP/proof.csv" "s3://$bucket/incoming/$name.csv" --only-show-errors > /dev/null || fail "the upload"
+          ran=""
+          for _ in $(seq 40); do
+            sleep 15
+            tasks=$(for status in RUNNING STOPPED; do
+              aws ecs list-tasks --cluster "$cluster" --family "${family%:*}" --desired-status "$status" --query 'taskArns[]' --output text
+            done | xargs)
+            [ -n "$tasks" ] || continue
+            # shellcheck disable=SC2086 # one argument per task
+            ran=$(aws ecs describe-tasks --cluster "$cluster" --tasks $tasks --output json | jq -r --arg key "incoming/$name.csv" \
+              'first(.tasks[] | select(.lastStatus == "STOPPED" and any(.overrides.containerOverrides[]?.environment[]?; .value == $key)))
+                | "\(.taskDefinitionArn) \(.containers[0].exitCode)"')
+            [ -z "$ran" ] || break
+          done
+          [ -n "$ran" ] || fail "no ingest task finished for the uploaded file"
+          [ "$ran" = "$want 0" ] || fail "the ingest task failed or ran another task definition revision"
+          aws s3 cp "s3://$bucket/reports/$name.json" - | jq -e '.saved == 1' > /dev/null || fail "the report has no saved row"
+          echo "Proof passed: the services and the ingest task run the new task definitions" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Without a token the API must answer 401, and the preflight must carry the CORS header. The script reads
       # and masks the stack outputs itself; nothing is handed over through GITHUB_OUTPUT.

@@ -20,6 +20,8 @@ Only dev can be destroyed. The typed repository name is checked by the workflow.
 never read or changed, and `IAC_TOOL` is not read. Identifiers are masked before use and never printed.
 
 `--tf-outputs` (Terraform path): steps 1 and 2 only; `--after-units`: task definitions deregistered, then step 7.
+With `--unused-store` (Terraform path, removal of PostgreSQL from a running environment): before the units, only the
+check that nothing uses it; after them, only the migration task definitions are deregistered.
 
 Exit codes: 0 done; 1 refused or failed (the message names the cause, never a value).
 """
@@ -352,9 +354,45 @@ def _plan(
     return lines
 
 
+def _reads_the_table(ecs: Any, definition: str) -> bool:
+    containers = ecs.describe_task_definition(taskDefinition=definition)["taskDefinition"]["containerDefinitions"]
+    wanted = {"name": "DATA_STORE", "value": "dynamodb"}
+    return all(wanted in container.get("environment", []) for container in containers)
+
+
+def check_store_unused(env: str, region: str, factory: ClientFactory, emit: Emit) -> None:
+    """Refuse unless every service, the ingest rule target and every running task are on the history table."""
+    suffix = f"{region.replace('-', '')}-oecalc-ecs"
+    cluster = f"ecsc-{suffix}-{env}"
+    ecs, events = factory("ecs", region), factory("events", region)
+    definitions: list[str] = []
+    with _aws("read what runs on the cluster"):
+        try:
+            for arn in ecs.list_services(cluster=cluster, maxResults=100)["serviceArns"]:
+                found = ecs.describe_services(cluster=cluster, services=[arn])["services"]
+                definitions += [str(service["taskDefinition"]) for service in found]
+            tasks = ecs.list_tasks(cluster=cluster)["taskArns"]
+            if tasks:
+                found = ecs.describe_tasks(cluster=cluster, tasks=tasks)["tasks"]
+                definitions += [str(task["taskDefinitionArn"]) for task in found]
+        except ClientError as exc:
+            if error_code(exc) != "ClusterNotFoundException":
+                raise
+        try:
+            targets = events.list_targets_by_rule(Rule=f"evr-{suffix}-ingest-{env}")["Targets"]
+            definitions += [str(target["EcsParameters"]["TaskDefinitionArn"]) for target in targets]
+        except ClientError as exc:
+            if error_code(exc) != "ResourceNotFoundException":
+                raise
+        others = sum(not _reads_the_table(ecs, definition) for definition in set(definitions))
+    if others:
+        raise ScriptError(f"refusing: {others} task definition(s) in use still read PostgreSQL; deploy dynamodb first")
+    emit(f"nothing uses PostgreSQL: {len(set(definitions))} task definition(s) in use, all on the history table")
+
+
 def terraform_steps(
     env: str, folder: Path, *, mode: str, after_units: bool, region: str, factory: ClientFactory, emit: Emit,
-    sleep: Sleep, masker: Masker, aws_root: Path = AWS_ROOT,
+    sleep: Sleep, masker: Masker, aws_root: Path = AWS_ROOT, unused_store: bool = False,
 ) -> None:  # fmt: skip
     """Terraform path, around the unit destroys: before them the weight check and NAT off, after them the leftovers."""
     if env != DESTROYABLE_ENV:
@@ -364,7 +402,7 @@ def terraform_steps(
         # `skip_destroy` keeps the task definition revisions ACTIVE: those of the seven families are deregistered.
         ecs = factory("ecs", region)
         with _aws("deregister the task definitions"):
-            for image in IMAGES:
+            for image in [image for image in IMAGES if not unused_store or image.name == "migrate"]:
                 family = f"ecst-{region.replace('-', '')}-oecalc-ecs-{image.name}-{env}"
                 # The list shrinks as revisions are deregistered, so it is read again until it is empty.
                 for _ in range(MAX_EMPTY_PASSES):
@@ -376,9 +414,15 @@ def terraform_steps(
                     emit(f"{image.name}: {len(arns)} task definition revision(s) deregistered")
                 else:
                     raise ScriptError(f"{image.name}: task definitions still ACTIVE after the maximum number of passes")
+        if unused_store:  # the environment keeps running: nothing else is removed
+            return
         names = ((registry.get("mustNotExist") or {}).get(env) or {}).get("secrets", [])
         force_delete_pending_secrets(factory("secretsmanager", region), names, emit)
         return
+    if unused_store:
+        check_store_unused(env, region, factory, emit)
+        return
+    emit("Kept: history-store (table and key)")
     emit(check_backend_weight(env, factory, region, masker, aws_root, registry))
     network, switch = (read_json_object(folder / f"{u}.json", "unit outputs") for u in ("network", "nat-scheduler"))
     vpc_id, function = network.get("vpc_id", {}).get("value"), switch.get("function_name", {}).get("value")
@@ -468,6 +512,7 @@ def main(
     parser.add_argument("--profile")
     parser.add_argument("--tf-outputs", type=Path, help="Terraform path: folder with the unit outputs")
     parser.add_argument("--after-units", action="store_true", help="Terraform path: the steps after the unit destroys")
+    parser.add_argument("--unused-store", action="store_true", help="Terraform path: remove only PostgreSQL")
     args = parser.parse_args(argv)
     variables = os.environ if environ is None else environ
     masker = Masker(emit)
@@ -483,9 +528,11 @@ def main(
             terraform_steps(
                 args.env, args.tf_outputs, mode=args.mode, after_units=args.after_units, region=region,
                 factory=factory or make_client_factory(args.profile), emit=emit, sleep=sleep, masker=masker,
-                aws_root=aws_root,
+                aws_root=aws_root, unused_store=args.unused_store,
             )  # fmt: skip
             return 0
+        if args.unused_store:
+            raise ScriptError("--unused-store exists for the Terraform path only")
         result = destroy(
             args.env,
             mode=args.mode,

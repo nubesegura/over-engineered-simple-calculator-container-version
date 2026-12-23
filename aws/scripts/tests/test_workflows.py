@@ -639,7 +639,7 @@ DEPLOY_GATE = (
     "github.event_name == 'workflow_dispatch' || (vars.RUN_CI_ON_GITHUB != 'false' && vars.DEPLOY_ON_PUSH == 'true')"
 )
 SECRET_REF = re.compile(r"\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
-JOB_TIMEOUTS = {"deploy.yml": {"deploy": 60}, "destroy-dev.yml": {"destroy": 120}}
+JOB_TIMEOUTS = {"deploy.yml": {"deploy": 90}, "destroy-dev.yml": {"destroy": 120}}
 
 
 def squash(text: object) -> str:
@@ -827,8 +827,8 @@ def check_destroy_modes(path: Path) -> Problems:
     if '--env dev --mode "$MODE"' not in squash(step_named(data, "destroy", "Plan or destroy").get("run", "")):
         problems.append("destroy-dev.yml: the script must receive --env dev --mode $MODE")
     leftover = squash(step_named(data, "destroy", "Verify nothing").get("if", ""))
-    if leftover != "${{ inputs.mode == 'destroy' }}":
-        problems.append("destroy-dev.yml: the leftover check must run in mode destroy only")
+    if leftover != "${{ inputs.mode == 'destroy' && inputs.scope == 'environment' }}":
+        problems.append("destroy-dev.yml: the leftover check must run in mode destroy of the environment only")
     if (WORKFLOWS / "destroy-prod.yml").exists():
         problems.append("there must be no destroy workflow for prod")
     return problems
@@ -961,7 +961,7 @@ def test_mutation_reusable_secret_not_declared_or_unused(tmp_path: Path) -> None
     problems = check_secrets_by_name(path)
     assert "deploy.yml: secret SUPPORT_EMAIL is not declared" in problems
     assert "deploy.yml: secret SUPPORT_EMAIL is used but not declared" in problems
-    path = mutated(tmp_path, "deploy.yml", "role-arn: ${{ secrets.ROLE_ARN }}", "role-arn: ''")
+    path = mutated(tmp_path, "deploy.yml", "${{ secrets.ROLE_ARN }}", "''", count=-1)
     assert check_secrets_by_name(path) == ["deploy.yml: secret ROLE_ARN is declared but never used"]
     path = mutated(tmp_path, "deploy.yml", "secrets.AWS_ACCOUNT_ID }}", "secrets.ACCOUNT }}", count=1)
     assert "deploy.yml: secret ACCOUNT is used but not declared" in check_secrets_by_name(path)
@@ -1154,7 +1154,7 @@ def test_mutation_deploy_modes(tmp_path: Path, old: str, new: str) -> None:
         ('[ "$MODE" = "destroy" ] && [ "$CONFIRM" != "$REPO_NAME" ]', '[ "$MODE" = "destroy" ] && [ -z "$CONFIRM" ]'),
         ('[ "$MODE" != "plan" ] && [ "$MODE" != "destroy" ]', '[ "$MODE" = "other" ]'),
         ('--env dev --mode "$MODE"', "--env dev --mode destroy"),
-        ("if: ${{ inputs.mode == 'destroy' }}", "if: ${{ always() }}"),
+        ("if: ${{ inputs.mode == 'destroy' && inputs.scope == 'environment' }}", "if: ${{ always() }}"),
     ],
 )
 def test_mutation_destroy_modes(tmp_path: Path, old: str, new: str) -> None:

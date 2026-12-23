@@ -78,7 +78,7 @@ OK_TO_DEPLOY = frozenset({"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK
 EMPTY_CHANGE_SET_REASONS = ("didn't contain changes", "No updates are to be performed")
 MODES = ("deploy", "review-only", "evidence")
 POLL_SECONDS = 15
-MAX_POLLS = 240  # 60 minutes, the timeout of the deploy job
+MAX_POLLS = 240  # 60 minutes
 REASON_LIMIT = 300
 NAT_POLL_SECONDS = 10
 NAT_MAX_POLLS = 60
@@ -576,11 +576,15 @@ def _wait_task_stopped(ecs: Any, cluster: str, task_arn: str, sleep: Sleep) -> d
 TERRAFORM_OUTPUTS: dict[str, tuple[str, ...]] = {
     "NatSchedulerFunctionName": ("nat-scheduler", "function_name"),
     "VpcId": ("network", "vpc_id"),
-    "PrivateSubnetIds": ("cluster", "migrate_subnet_ids"),
-    "JobSecurityGroupId": ("cluster", "migrate_security_group_id"),
+    "PrivateSubnetIds": ("network", "private_subnet_ids"),
     "ClusterArn": ("cluster", "cluster_arn"),
-    "MigrateTaskDefinitionArn": ("cluster", "migrate_task_definition_arn"),
     **{image.repository_output: ("registry", "repository_urls", image.name) for image in images.IMAGES},
+}
+# Read only with DATA_STORE=postgres: the db-rotation unit is not applied with dynamodb.
+MIGRATION_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "PrivateSubnetIds": ("db-rotation", "migrate_subnet_ids"),
+    "JobSecurityGroupId": ("db-rotation", "migrate_security_group_id"),
+    "MigrateTaskDefinitionArn": ("db-rotation", "migrate_task_definition_arn"),
 }
 
 
@@ -602,12 +606,15 @@ def after_foundation(
     folder: Path, environ: Mapping[str, str], factory: ClientFactory, runner: Runner, sleep: Sleep, masker: Masker,
     aws_root: Path,
 ) -> None:  # fmt: skip
-    """Terraform path (dev only), between the foundation and the app units: NAT on, image push, migration."""
+    """Terraform path (dev only), before the app units: NAT on, image push and, with postgres, the migration."""
     region = str(environment_entry(read_registry(aws_root), "dev")["region"])
-    outputs = terraform_outputs(folder, TERRAFORM_OUTPUTS, masker)
+    postgres = environ.get("DATA_STORE", "").strip() != "dynamodb"
+    outputs = terraform_outputs(folder, TERRAFORM_OUTPUTS | (MIGRATION_OUTPUTS if postgres else {}), masker)
     nat_on(factory("lambda", region), factory("ec2", region), outputs, sleep, print_line)
     images.push("dev", outputs, environ=environ, factory=factory, runner=runner, masker=masker, emit=print_line,
                 aws_root=aws_root)  # fmt: skip
+    if not postgres:
+        return
     run_id = environ.get("GITHUB_RUN_ID", "").strip() or "local"
     run_migration(factory("ecs", region), outputs, run_id, sleep, masker, print_line)
 

@@ -1,6 +1,7 @@
 """In-memory fakes of the outbound ports, shared by the unit tests."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from calculator_core.application.errors import InfrastructureError
@@ -10,6 +11,22 @@ from calculator_core.domain.history import HistoryCursor
 
 FIXED_ID = UUID("00000000-0000-0000-0000-000000000001")
 FIXED_NOW = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
+
+
+def history_table(name: str) -> dict[str, Any]:
+    """`create_table` arguments of the history table, for the mocked DynamoDB."""
+    return {
+        "TableName": name,
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+    }
 
 
 class FixedClock:

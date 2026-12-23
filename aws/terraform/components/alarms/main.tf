@@ -1,5 +1,7 @@
-# The 21 alarms of the app: CPU, memory and healthy hosts per service, load balancer and target 5XX, database storage,
-# connections and CPU, and failed invocations of the ingest rule. Every value comes from the CloudFormation alarms stack.
+# The 20 alarms of the app: CPU, memory and healthy hosts per service, load balancer and target 5XX, failed invocations
+# of the ingest rule and throttles of the history table. The three database alarms live in the database unit, which
+# exists only with the postgres data store. Apart from the throttles, every value comes from the CloudFormation alarms
+# stack.
 locals {
   services = ["add", "sub", "mul", "div", "history"]
 
@@ -53,7 +55,7 @@ locals {
     }
   }
 
-  # 5XX and ingest rule: no traffic means no errors (notBreaching). A database that stops reporting is a problem.
+  # 5XX and ingest rule: no traffic means no errors (notBreaching).
   shared = {
     for name, a in {
       "alb-5xx" = {
@@ -67,24 +69,6 @@ locals {
         operator    = "GreaterThanThreshold", threshold = var.target_5xx_count, periods = 1, datapoints = null
         missing     = "notBreaching", namespace = "AWS/ApplicationELB", metric = "HTTPCode_Target_5XX_Count"
         statistic   = "Sum", dimensions = { LoadBalancer = local.load_balancer }
-      }
-      "db-free-storage" = {
-        description = "The database has less than ${var.db_free_storage_bytes} bytes of free storage"
-        operator    = "LessThanThreshold", threshold = var.db_free_storage_bytes, periods = 1, datapoints = null
-        missing     = "breaching", namespace = "AWS/RDS", metric = "FreeStorageSpace"
-        statistic   = "Minimum", dimensions = { DBInstanceIdentifier = var.db_instance_identifier }
-      }
-      "db-connections" = {
-        description = "The database has more than ${var.db_connections} connections"
-        operator    = "GreaterThanThreshold", threshold = var.db_connections, periods = 2, datapoints = null
-        missing     = "breaching", namespace = "AWS/RDS", metric = "DatabaseConnections"
-        statistic   = "Maximum", dimensions = { DBInstanceIdentifier = var.db_instance_identifier }
-      }
-      "db-cpu" = {
-        description = "Database CPU utilization is above ${var.db_cpu_percent} percent"
-        operator    = "GreaterThanThreshold", threshold = var.db_cpu_percent, periods = 3, datapoints = 3
-        missing     = "breaching", namespace = "AWS/RDS", metric = "CPUUtilization"
-        statistic   = "Average", dimensions = { DBInstanceIdentifier = var.db_instance_identifier }
       }
       "ingest-failed-invocations" = {
         description = "EventBridge could not start the ingestion task for an uploaded file"
@@ -110,7 +94,27 @@ locals {
     }
   }
 
-  alarms = merge(local.service_utilization, local.healthy_hosts, local.shared)
+  # Any throttled read or write of the history table.
+  history_throttles = {
+    for direction, metric_name in { read = "ReadThrottleEvents", write = "WriteThrottleEvents" } : "history-${direction}-throttles" => {
+      descriptor                         = "ecs-history-${direction}-throttles"
+      description                        = "The history table throttled ${direction} requests"
+      comparison_operator                = "GreaterThanThreshold"
+      threshold                          = 0
+      evaluation_periods                 = 1
+      datapoints_to_alarm                = null
+      treat_missing_data                 = "notBreaching"
+      metric = {
+        namespace   = "AWS/DynamoDB"
+        metric_name = metric_name
+        statistic   = "Sum"
+        period      = 60
+        dimensions  = { TableName = var.history_table_name }
+      }
+    }
+  }
+
+  alarms = merge(local.service_utilization, local.healthy_hosts, local.shared, local.history_throttles)
 }
 
 module "alarms" {
@@ -122,4 +126,23 @@ module "alarms" {
 
   alarms            = local.alarms
   alarm_action_arns = [var.alert_topic_arn]
+}
+
+# The services are at 0 at night: the healthy host and load balancer 5XX alarms take no action during the mute. When it
+# ends, CloudWatch runs the action of an alarm whose state differs from the one at its start.
+resource "aws_cloudwatch_alarm_mute_rule" "night" {
+  name        = "amr-${var.region_code}-${var.context}-ecs-night-${var.env_type}"
+  description = "Healthy host and load balancer 5XX alarms muted while the services are stopped"
+
+  rule {
+    schedule {
+      expression = var.mute_schedule
+      duration   = var.mute_duration
+      timezone   = var.time_zone
+    }
+  }
+
+  mute_targets {
+    alarm_names = [for key in concat(keys(local.healthy_hosts), ["alb-5xx"]) : module.alarms.alarm_names[key]]
+  }
 }

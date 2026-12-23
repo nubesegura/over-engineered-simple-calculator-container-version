@@ -52,15 +52,17 @@ def decode_cursor(value: str) -> HistoryCursor:
         payload = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
         occurred_at = datetime.fromisoformat(payload["t"])
         calculation_id = UUID(payload["i"])
+        if occurred_at.tzinfo is None:
+            raise InvalidCursorError()
+        occurred_at.astimezone(UTC)  # both stores compare in UTC: it must be representable
     except (
         binascii.Error,
         ValueError,
+        OverflowError,
         KeyError,
         TypeError,
         AttributeError,
         RecursionError,
     ) as error:
         raise InvalidCursorError() from error
-    if occurred_at.tzinfo is None:
-        raise InvalidCursorError()
     return HistoryCursor(occurred_at, calculation_id)

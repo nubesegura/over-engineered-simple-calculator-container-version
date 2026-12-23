@@ -9,7 +9,8 @@ that variable is set; (3) the baseline permissions boundary policy exists; (4) t
 SSM exists and is ISSUED; (5) the Cognito values are present in the environment (`COGNITO_USER_POOL_ID`,
 `COGNITO_APP_CLIENT_ID`: presence only, never printed); (6) the names of `mustNotExist` are free, checked only
 while the root stack that creates them does not exist (secrets also with planned deletion); (7) dev: no
-start within 75 minutes before the nightly NAT off time (A13); (8) prod: FinOps/budget record
+start within 75 minutes (Terraform path: 100) before the nightly NAT off
+time (A13); (8) prod: FinOps/budget record
 (`PROD_FINOPS_BUDGET_RECORD`), nested policy rehearsal (`PROD_NESTED_POLICY_REHEARSAL`) and, after 2027-03-31,
 a non-empty web ACL (A15).
 `--bucket` (deploy): the SAM artifacts bucket named by SSM resolves, belongs to the verified account and lives in
@@ -57,6 +58,8 @@ BUCKET_REGION = "us-east-2"
 ADDONS_ACTION = "owner action: account add-ons"
 BASELINE_ACTION = "owner action: account baseline"
 NAT_GUARD_MINUTES = 75
+# The Terraform job may run longer, and it must end before the services stop at night.
+TERRAFORM_NAT_GUARD_MINUTES = 100
 WAF_DEADLINE = date(2027, 3, 31)
 COGNITO_VARIABLES = ("COGNITO_USER_POOL_ID", "COGNITO_APP_CLIENT_ID")
 _CRON_TIME = re.compile(r"^cron\(\s*(\d{1,2})\s+(\d{1,2})\s")
@@ -297,8 +300,8 @@ def check_names_free(env: str, factory: ClientFactory, aws_root: Path) -> None:
         )
 
 
-def check_nat_off_time(env: str, aws_root: Path, clock: Clock) -> None:
-    """Dev only: refuse to start within 75 minutes before the nightly NAT off time (A13)."""
+def check_nat_off_time(env: str, aws_root: Path, clock: Clock, minutes: int = NAT_GUARD_MINUTES) -> None:
+    """Dev only: refuse to start within `minutes` before the nightly NAT off time (A13)."""
     if env != "dev":
         return
     parameters = _parameters(env, aws_root)
@@ -312,10 +315,10 @@ def check_nat_off_time(env: str, aws_root: Path, clock: Clock) -> None:
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise FrontCheckError("NatTimeZone is not a known time zone") from exc
     off = now.replace(hour=int(match.group(2)), minute=int(match.group(1)), second=0, microsecond=0)
-    if off - timedelta(minutes=NAT_GUARD_MINUTES) <= now < off:
+    if off - timedelta(minutes=minutes) <= now < off:
         raise FrontCheckError(
             f"the deploy would run into the nightly NAT shutdown ({off:%H:%M} {parameters['NatTimeZone']}): "
-            f"start it more than {NAT_GUARD_MINUTES} minutes before, or after the NAT is back on"
+            f"start it more than {minutes} minutes before, or after the NAT is back on"
         )
 
 
@@ -386,7 +389,9 @@ def run_checks(
         attempt("secrets present", lambda: check_secrets_present(environ))
     attempt("cognito values", lambda: check_cognito(environ, masker))
     if env == "dev":
-        attempt("NAT off time", lambda: check_nat_off_time(env, aws_root, clock))
+        terraform = environ.get("IAC_TOOL", "").strip() == "terraform"
+        minutes = TERRAFORM_NAT_GUARD_MINUTES if terraform else NAT_GUARD_MINUTES
+        attempt("NAT off time", lambda: check_nat_off_time(env, aws_root, clock, minutes))
     try:
         account = verified_account(factory, masker)
         boundary = boundary_name(env, aws_root)

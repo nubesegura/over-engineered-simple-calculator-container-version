@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -279,3 +280,21 @@ def test_an_ecs_task_counts_only_while_it_is_not_stopped(world: World, status: s
     world.tagging.resources = [f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/ecsc-fake-dev/0fake0001"]
     world.ecs.status = status
     assert world.main()[0] == code
+
+
+@pytest.mark.parametrize(
+    ("state", "code", "label"), [("Enabled", 0, "(not counted): 2"), ("Disabled", 1, "LEFT OVER: 2")]
+)
+def test_the_history_table_and_its_key_are_kept_while_the_key_is_enabled(
+    world: World, state: str, code: int, label: str
+) -> None:
+    table = f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/tb-useast2-oecalc-ecs-history-dev"
+    name = [{"Key": "Name", "Value": "kms-useast2-oecalc-ecs-history-dev"}]
+    listed = [{"ResourceARN": table}, {"ResourceARN": KEY_ARN, "Tags": name}]
+    world.tagging.get_resources = lambda **kwargs: {"ResourceTagMappingList": listed}  # type: ignore[method-assign]
+    description = {"Table": {"SSEDescription": {"KMSMasterKeyArn": KEY_ARN}}}
+    world.factory.clients["dynamodb"] = SimpleNamespace(describe_table=lambda **kwargs: description)
+    world.kms.states = {KEY_ARN: state}
+    result, out = world.main()
+    assert result == code
+    assert label in out.text

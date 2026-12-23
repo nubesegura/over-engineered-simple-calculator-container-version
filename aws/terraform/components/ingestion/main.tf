@@ -1,5 +1,6 @@
 # CSV ingestion: the ingest task definition (with log group and roles), the rule that starts one task per uploaded file,
-# its role, and the rule that alerts when any task of the cluster fails.
+# its role, and the rule that alerts when any task of the cluster fails. Each data store has its own
+# container settings and task role statements: nothing of the other one reaches the task.
 data "aws_partition" "current" {}
 
 data "aws_region" "current" {}
@@ -20,9 +21,108 @@ locals {
   via_secrets = { StringEquals = { "kms:ViaService" = ["secretsmanager.${local.region}.amazonaws.com"] } }
   via_s3      = { StringEquals = { "kms:ViaService" = ["s3.${local.region}.amazonaws.com"] } }
   via_sns     = { StringEquals = { "kms:ViaService" = ["sns.${local.region}.amazonaws.com"] } }
+  via_table   = { StringEquals = { "kms:ViaService" = ["dynamodb.${local.region}.amazonaws.com"] } }
+
+  postgres = var.data_store == "postgres"
+
+  # INGEST_BUCKET and INGEST_KEY are not set here: the rule target injects them on every run.
+  environment = merge(
+    {
+      ENVIRONMENT         = var.env_type
+      SERVICE_NAME        = "ingest"
+      ALERT_TOPIC_ARN     = var.alert_topic_arn
+      CORS_ALLOWED_ORIGIN = var.web_origin
+    },
+    { for k, v in {
+      APP_SECRET_ARN = var.app_secret_arn
+      DB_HOST        = var.db_host
+      DB_PORT        = var.db_port == null ? null : tostring(var.db_port)
+      DB_NAME        = var.db_name
+    } : k => v if local.postgres },
+    # The account-based DynamoDB host is turned off: the gateway endpoint covers the regional one.
+    { for k, v in {
+      DATA_STORE                   = var.data_store
+      HISTORY_TABLE_NAME           = var.history_table_name
+      AWS_ACCOUNT_ID_ENDPOINT_MODE = "disabled"
+    } : k => v if !local.postgres },
+  )
+
+  # The store (the application secret or the history table), the bucket prefixes, the keys and the alerts topic.
+  # No ListBucket.
+  secret_statements = [
+    {
+      sid       = "ReadApplicationSecret"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = [var.app_secret_arn]
+      condition = {}
+    },
+    {
+      sid       = "DecryptSecretWithEnvironmentKey"
+      actions   = ["kms:Decrypt"]
+      resources = [var.kms_key_arn]
+      condition = local.via_secrets
+    },
+  ]
+
+  table_statements = [
+    {
+      sid       = "WriteHistoryTable"
+      actions   = ["dynamodb:PutItem"]
+      resources = [var.history_table_arn]
+      condition = {}
+    },
+    {
+      sid       = "DecryptWithTableKey"
+      actions   = ["kms:Decrypt"]
+      resources = [var.history_kms_key_arn]
+      condition = local.via_table
+    },
+  ]
+
+  common_statements = [
+    {
+      sid       = "ReadAndRemoveIncoming"
+      actions   = ["s3:GetObject", "s3:DeleteObject"]
+      resources = ["${var.ingest_bucket_arn}/incoming/*"]
+      condition = {}
+    },
+    {
+      sid     = "WriteResults"
+      actions = ["s3:PutObject"]
+      resources = [
+        "${var.ingest_bucket_arn}/reports/*",
+        "${var.ingest_bucket_arn}/processed/*",
+        "${var.ingest_bucket_arn}/rejected/*",
+      ]
+      condition = {}
+    },
+    {
+      sid       = "UseEnvironmentKeyForObjects"
+      actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+      resources = [var.kms_key_arn]
+      condition = local.via_s3
+    },
+    {
+      sid       = "PublishAlerts"
+      actions   = ["sns:Publish"]
+      resources = [var.alert_topic_arn]
+      condition = {}
+    },
+    {
+      sid       = "UseEnvironmentKeyForAlerts"
+      actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+      resources = [var.kms_key_arn]
+      condition = local.via_sns
+    },
+  ]
+
+  statements = concat(
+    [for statement in local.secret_statements : statement if local.postgres],
+    [for statement in local.table_statements : statement if !local.postgres],
+    local.common_statements,
+  )
 }
 
-# INGEST_BUCKET and INGEST_KEY are not set here: the rule target injects them on every run.
 module "task" {
   source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/ecs-task?ref=v0.4.0"
 
@@ -39,62 +139,8 @@ module "task" {
 
   writable_volumes = { tmp = "/tmp" }
 
-  environment = {
-    ENVIRONMENT         = var.env_type
-    SERVICE_NAME        = "ingest"
-    APP_SECRET_ARN      = var.app_secret_arn
-    DB_HOST             = var.db_host
-    DB_PORT             = tostring(var.db_port)
-    DB_NAME             = var.db_name
-    ALERT_TOPIC_ARN     = var.alert_topic_arn
-    CORS_ALLOWED_ORIGIN = var.web_origin
-  }
-
-  # The application secret, the bucket prefixes it needs, the key and the alerts topic. No ListBucket.
-  statements = [
-    {
-      sid       = "ReadApplicationSecret"
-      actions   = ["secretsmanager:GetSecretValue"]
-      resources = [var.app_secret_arn]
-    },
-    {
-      sid       = "DecryptSecretWithEnvironmentKey"
-      actions   = ["kms:Decrypt"]
-      resources = [var.kms_key_arn]
-      condition = local.via_secrets
-    },
-    {
-      sid       = "ReadAndRemoveIncoming"
-      actions   = ["s3:GetObject", "s3:DeleteObject"]
-      resources = ["${var.ingest_bucket_arn}/incoming/*"]
-    },
-    {
-      sid     = "WriteResults"
-      actions = ["s3:PutObject"]
-      resources = [
-        "${var.ingest_bucket_arn}/reports/*",
-        "${var.ingest_bucket_arn}/processed/*",
-        "${var.ingest_bucket_arn}/rejected/*",
-      ]
-    },
-    {
-      sid       = "UseEnvironmentKeyForObjects"
-      actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
-      resources = [var.kms_key_arn]
-      condition = local.via_s3
-    },
-    {
-      sid       = "PublishAlerts"
-      actions   = ["sns:Publish"]
-      resources = [var.alert_topic_arn]
-    },
-    {
-      sid       = "UseEnvironmentKeyForAlerts"
-      actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
-      resources = [var.kms_key_arn]
-      condition = local.via_sns
-    },
-  ]
+  environment = local.environment
+  statements  = local.statements
 
   log_retention_days        = var.log_retention_days
   permissions_boundary_name = var.permissions_boundary_name
@@ -205,7 +251,8 @@ module "ingest_rule" {
   depends_on = [aws_iam_role_policy.events]
 }
 
-# Any task of this cluster that stops with a non-zero exit code or never starts alerts.
+# A task of this cluster alerts when its container exits by itself with a non-zero code or when it never starts. Tasks
+# that the scheduler stops (night stop, deployments) do not: failed health checks reach the healthy host alarms.
 module "task_failed_rule" {
   source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/eventbridge-rule?ref=v0.4.0"
 
@@ -223,7 +270,7 @@ module "task_failed_rule" {
       clusterArn = [var.cluster_arn]
       lastStatus = ["STOPPED"]
       "$or" = [
-        { containers = { exitCode = [{ "anything-but" = 0 }] } },
+        { containers = { exitCode = [{ "anything-but" = 0 }] }, stopCode = ["EssentialContainerExited"] },
         { stopCode = ["TaskFailedToStart"] },
       ]
     }

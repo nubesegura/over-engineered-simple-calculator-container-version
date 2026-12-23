@@ -1,4 +1,5 @@
-# Application secret, rotation function with its schedule and errors alarm, and the failed-rotation rule.
+# Application secret, rotation function with its errors alarm, the failed-rotation rule, the migration task and the
+# policy of the master secret.
 locals {
   # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
   mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
@@ -11,6 +12,9 @@ locals {
   zip    = get_env("TG_DB_ROTATION_ZIP", "")
   bucket = get_env("TG_ARTIFACT_BUCKET", "")
   prefix = "over-engineered-simple-calculator-container-version/${local.env_vars.locals.env}/db-rotation"
+
+  # Content hash of the migration image, as aws/scripts/images.py computes it (migration_tag()).
+  migration_tag = get_env("MIGRATION_IMAGE_TAG", "")
 
   # Commands that never write the function accept placeholders; plan and apply stop without the real values.
   offline = contains(["init", "validate", "output", "show", "destroy", "state"], get_terraform_command())
@@ -45,6 +49,18 @@ dependency "database" {
   mock_outputs = {
     master_secret_arn  = "arn:aws:secretsmanager:us-east-2:111122223333:secret:rds!db-mock"
     master_secret_name = "rds!db-mock"
+    address            = "mock-db.example.internal"
+    port               = 5432
+    db_name            = "calculator"
+  }
+  mock_outputs_allowed_terraform_commands = local.mock_commands
+}
+
+dependency "registry" {
+  config_path = "../registry"
+  mock_outputs = {
+    repository_urls = { migrate = "111122223333.dkr.ecr.us-east-2.amazonaws.com/mock-migrate" }
+    repository_arns = { migrate = "arn:aws:ecr:us-east-2:111122223333:repository/mock-migrate" }
   }
   mock_outputs_allowed_terraform_commands = local.mock_commands
 }
@@ -54,11 +70,18 @@ inputs = {
   log_retention_days          = local.env_vars.locals.log_retention_days
   secret_recovery_window_days = local.env_vars.locals.secret_recovery_window_days
 
-  rotation_enabled = local.env_vars.locals.rotation_enabled
+  task_cpu       = local.env_vars.locals.task_cpu
+  task_memory_mb = local.env_vars.locals.task_memory_mb
 
-  # Days fixed in the expression: gaps of 3 days (4 at the end of 31-day months).
-  rotation_schedule_expression = "cron(0 ${local.env_vars.locals.rotation_window_start_hour_utc} 1,4,7,10,13,16,19,22,25,28 * ? *)"
-  rotation_window_duration     = local.env_vars.locals.rotation_window_duration
+  image_repository_url = dependency.registry.outputs.repository_urls["migrate"]
+  image_repository_arn = dependency.registry.outputs.repository_arns["migrate"]
+  image_tag = (
+    local.migration_tag != "" ? local.migration_tag :
+    local.offline ? "migrate-placeholder" : tonumber("set MIGRATION_IMAGE_TAG before plan or apply")
+  )
+  db_host = dependency.database.outputs.address
+  db_port = dependency.database.outputs.port
+  db_name = dependency.database.outputs.db_name
 
   subnet_ids            = dependency.network.outputs.private_subnet_ids
   security_group_id     = dependency.network.outputs.job_security_group_id

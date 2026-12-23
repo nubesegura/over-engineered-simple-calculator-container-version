@@ -1,4 +1,4 @@
-# PostgreSQL instance and the rotation of its managed master secret.
+# PostgreSQL instance, the rotation of its managed master secret and its three alarms.
 locals {
   # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
   mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
@@ -21,7 +21,8 @@ dependency "network" {
 dependency "security" {
   config_path = "../security"
   mock_outputs = {
-    kms_key_arn = "arn:aws:kms:us-east-2:111122223333:key/00000000-0000-0000-0000-000000000000"
+    kms_key_arn     = "arn:aws:kms:us-east-2:111122223333:key/00000000-0000-0000-0000-000000000000"
+    alert_topic_arn = "arn:aws:sns:us-east-2:111122223333:mock-topic"
   }
   mock_outputs_allowed_terraform_commands = local.mock_commands
 }
@@ -40,4 +41,9 @@ inputs = {
   subnet_ids        = dependency.network.outputs.private_subnet_ids
   security_group_id = dependency.network.outputs.db_security_group_id
   kms_key_arn       = dependency.security.outputs.kms_key_arn
+
+  alert_topic_arn       = dependency.security.outputs.alert_topic_arn
+  db_free_storage_bytes = local.env_vars.locals.alarm_db_free_storage_bytes
+  db_connections        = local.env_vars.locals.alarm_db_connections
+  db_cpu_percent        = local.env_vars.locals.alarm_db_cpu_percent
 }

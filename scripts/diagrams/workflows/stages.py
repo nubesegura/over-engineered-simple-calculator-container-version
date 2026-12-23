@@ -27,7 +27,7 @@ def stage(
 
 GATE = "runs unless the repository variable RUN_CI_ON_GITHUB is 'false' (a manual deploy ignores the switch)"
 PY = ["Checkout Repository", "Setup Python"]
-DM = "ubuntu-latest, 60 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write"
+DM = "ubuntu-latest, 90 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write"
 XM = "ubuntu-latest, 120 min, GitHub environment dev, concurrency iac-dev (shared with Deploy DEV), id-token: write"
 SS = "ubuntu-latest; concurrency security-scan-<ref>, a newer pull request run cancels the older"
 DEPLOY = "Deploy"
@@ -304,7 +304,7 @@ stages = {
         [
             task(
                 "Reject other IaC selector",
-                "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev, otherwise the job fails before the checkout.",
+                "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev; DATA_STORE unset or postgres, or dynamodb for dev with terraform. Otherwise the job fails before the checkout.",
                 "Reject an unsupported IaC selector",
             ),
             task("Check out", "Gets the code of the run.", "Checkout Repository"),
@@ -374,7 +374,7 @@ stages = {
             ),
             task(
                 "Read-only front checks",
-                "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
+                "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes (100 with terraform) before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
                 FC,
             ),
         ],
@@ -388,8 +388,8 @@ stages = {
         [
             task(
                 "Foundation change set",
-                "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time; a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
-                [DEPLOY, "Terraform foundation units"],
+                "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time (the database, rotation and cache units only with DATA_STORE=postgres); a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
+                [DEPLOY, "Terraform: units of the data store", "Terraform foundation units"],
             ),
             task(
                 "Lock default security group",
@@ -398,9 +398,10 @@ stages = {
             ),
             task(
                 "NAT on",
-                "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway. With terraform, the application secret first gets its value when it has none.",
+                "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway. With terraform, the credentials are renewed and, with postgres, the application secret first gets its value when it has none.",
                 [
                     DEPLOY,
+                    "Terraform: renew the credentials",
                     "First value of the application secret",
                     "NAT on, image push and migration",
                 ],
@@ -412,13 +413,13 @@ stages = {
             ),
             task(
                 "Run the migration",
-                "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy.",
-                DEPLOY,
+                "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy. With terraform only with postgres, followed by the rotation schedule of the application secret.",
+                [DEPLOY, "Terraform: rotation schedule after the migration"],
             ),
             task(
                 "App change set",
-                "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services and ingestion, with the same plan check.",
-                [DEPLOY, "Terraform app units"],
+                "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services, ingestion and alarms, with the same plan check, then a proof: the services are stable on the new task definitions and one uploaded row is ingested by the new revision.",
+                [DEPLOY, "Terraform app units", "Terraform: proof of the deployment"],
             ),
             task(
                 "prod: protect the stacks",
@@ -455,7 +456,7 @@ stages = {
             task("Check out", "Gets the code.", "Checkout Repository"),
             task(
                 "Validate the request",
-                "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm.",
+                "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm. Scope unused-store needs DATA_STORE=dynamodb and, to destroy, auth_check_passed.",
                 "Validate the request",
             ),
             task(
@@ -520,11 +521,12 @@ stages = {
             ),
             task(
                 "Terraform path",
-                "Only with IAC_TOOL=terraform, instead of the tasks above: NAT off, destroy plans that may only delete, units in reverse order in two halves with renewed credentials, task definitions deregistered, pending secrets freed. Mode plan only lists.",
+                "Only with IAC_TOOL=terraform, instead of the tasks above: NAT off, destroy plans that may only delete, units in reverse order in two halves with renewed credentials, task definitions deregistered, pending secrets freed; the history table and its key are kept. Scope unused-store removes only the PostgreSQL units, after checking that nothing uses them. Mode plan only lists.",
                 [
                     "Terraform: placeholder inputs of the destroy plans",
                     "Terraform: read the outputs for the NAT switch",
                     "Terraform: front check and NAT off",
+                    "Terraform: check that nothing uses PostgreSQL",
                     "Terraform: renew the credentials for the first units",
                     "Terraform: plan or destroy the first units",
                     "Terraform: renew the credentials for the last units",
@@ -536,9 +538,9 @@ stages = {
             ),
             task(
                 "Nothing left behind",
-                "post_destroy_check.py: NAT gateways, Elastic IPs and every resource tagged with the repository name, up to 4 passes 60 s apart; exit 1 when something is left.",
+                "post_destroy_check.py: NAT gateways, Elastic IPs and every resource tagged with the repository name, up to 4 passes 60 s apart; the history table and its key are labelled as kept; exit 1 when something is left.",
                 "Verify nothing is left behind",
-                "mode is destroy",
+                "mode is destroy and scope is environment",
             ),
         ],
     ),

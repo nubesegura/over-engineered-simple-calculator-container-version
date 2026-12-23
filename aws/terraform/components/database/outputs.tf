@@ -27,3 +27,8 @@ output "master_secret_name" {
   description = "Name of the master secret without the random suffix."
   value       = module.database.master_secret_name
 }
+
+output "alarm_names" {
+  description = "Alarm names by key."
+  value       = module.alarms.alarm_names
+}
