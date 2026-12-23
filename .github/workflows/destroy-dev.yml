@@ -135,7 +135,7 @@ jobs:
             echo "TG_DB_ROTATION_ZIP=$RUNNER_TEMP/no-package.zip"
             echo "IMAGE_TAG=destroy-placeholder"
             echo "MIGRATION_IMAGE_TAG=migrate-destroy-placeholder"
-            echo "SUPPORT_EMAIL=destroy@example.invalid"
+            echo "SUPPORT_EMAIL=destroy@placeholder.internal"
           } >> "$GITHUB_ENV"
 
       - name: "Terraform: read the outputs for the NAT switch"
