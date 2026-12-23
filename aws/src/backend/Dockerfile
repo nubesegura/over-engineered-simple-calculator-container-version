@@ -1,9 +1,9 @@
 # One image definition for every container service of the calculator.
 # Build context: aws/src/backend.   docker build --build-arg SERVICE=calc-add -t <repo>:<tag> aws/src/backend
 # SERVICE is one of: calc-add, calc-sub, calc-mul, calc-div, history, ingest, migrate.
-# Base image: python:3.14-slim-trixie, multi-arch index pinned by digest (resolved 2026-10-05),
+# Base image: python:3.14-slim-trixie, multi-arch index pinned by digest (resolved 2026-12-23),
 # pulled for linux/arm64 (the tasks run on Graviton). Refresh tag and digest together.
-ARG PYTHON_IMAGE=python:3.14-slim-trixie@sha256:c3e521df8b2b498a7a682e7e18676771cb80c6b75b8699af886b2d554ce40151
+ARG PYTHON_IMAGE=python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 # ---- build stage: dependencies and the calculator_core package, no secrets, no build tools kept ----
 # hadolint ignore=DL3029
