@@ -8,8 +8,10 @@ Terraform and Terragrunt definitions of the infrastructure were written to compa
 
 ## Decision
 
-`aws/terraform/` is an offline reference: the continuous integration runs `terraform fmt`, `terragrunt hcl fmt`, mandatory tag and state checks, `terraform validate` and `tflint` on every module, and nothing is planned or applied from this repository. The reference has no cache module; the ElastiCache resources exist only in CloudFormation. Names and tags of the shared resources match the CloudFormation definition.
+`aws/terraform/` is an offline reference: the continuous integration runs `terraform fmt`, `terragrunt hcl fmt`, mandatory tag and state checks, `terraform validate` and `tflint` on every module, and nothing is planned or applied from this repository. Names and tags of the shared resources match the CloudFormation definition.
 
 ## Consequences
 
-The Terraform tree describes the infrastructure without the cache and is not evidence of a working deployment. A later specification can add the cache module and turn the reference into a deployable path.
+The offline checks are not evidence of a working deployment.
+
+Update: the Terraform tree now has a cache module, and `dev` can be deployed with Terraform and Terragrunt (see [architecture](../architecture.md)).
