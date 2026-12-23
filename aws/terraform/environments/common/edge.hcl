@@ -1,29 +1,26 @@
-# Load balancer, listeners, target groups, token rules, WAF association and published
-# target (rows 29 to 34).
+# Load balancer with its listeners, target groups, rules and the published alias target.
 locals {
   env_vars = read_terragrunt_config(find_in_parent_folders("env.hcl"))
+
+  # GitHub environment variables in the workflows, shell variables in local runs.
+  cognito_user_pool_id  = get_env("COGNITO_USER_POOL_ID", "")
+  cognito_app_client_id = get_env("COGNITO_APP_CLIENT_ID", "")
+
+  # Commands that never write accept placeholders; plan and apply stop without the real values.
+  offline = contains(["init", "validate", "output", "show", "destroy", "state"], get_terraform_command())
+  missing = "set COGNITO_USER_POOL_ID and COGNITO_APP_CLIENT_ID before plan or apply"
 }
 
 terraform {
-  source = "${get_repo_root()}/modules/edge"
+  source = "${get_repo_root()}/aws/terraform//components/edge"
 }
 
 dependency "network" {
   config_path = "../network"
   mock_outputs = {
     vpc_id                = "vpc-00000000000000000"
-    public_subnet_ids     = ["subnet-00000000000000001", "subnet-00000000000000002"]
-    private_subnet_ids    = ["subnet-00000000000000011", "subnet-00000000000000012"]
+    public_subnet_ids     = ["subnet-00000000000000000", "subnet-11111111111111111"]
     alb_security_group_id = "sg-00000000000000000"
-  }
-  mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
-}
-
-dependency "storage" {
-  config_path = "../storage"
-  mock_outputs = {
-    alb_log_bucket_id = "mock-alb-log-bucket"
-    alb_log_prefix    = "alb"
   }
   mock_outputs_allowed_terraform_commands = ["init", "validate", "plan", "show"]
 }
@@ -32,11 +29,11 @@ inputs = {
   vpc_id                = dependency.network.outputs.vpc_id
   public_subnet_ids     = dependency.network.outputs.public_subnet_ids
   alb_security_group_id = dependency.network.outputs.alb_security_group_id
-  log_bucket_id         = dependency.storage.outputs.alb_log_bucket_id
-  log_prefix            = dependency.storage.outputs.alb_log_prefix
-  deletion_protection   = local.env_vars.locals.alb_deletion_protection
-  cognito_user_pool_id  = local.env_vars.locals.cognito_user_pool_id
-  cognito_app_client_id = local.env_vars.locals.cognito_app_client_id
-  enable_waf            = local.env_vars.locals.enable_waf
-  waf_acl_arn           = local.env_vars.locals.waf_acl_arn
+
+  cognito_user_pool_id  = local.cognito_user_pool_id != "" ? local.cognito_user_pool_id : local.offline ? "us-east-2_placeholder" : tonumber(local.missing)
+  cognito_app_client_id = local.cognito_app_client_id != "" ? local.cognito_app_client_id : local.offline ? "placeholder" : tonumber(local.missing)
+
+  access_logs_prefix             = "over-engineered-simple-calculator-container-version/${local.env_vars.locals.env}"
+  deletion_protection            = local.env_vars.locals.alb_deletion_protection
+  allow_internet_without_web_acl = local.env_vars.locals.alb_allow_internet_without_web_acl
 }

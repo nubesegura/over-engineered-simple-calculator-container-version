@@ -34,17 +34,17 @@ updates:
   - package-ecosystem: terraform
     directories:
       - /aws/terraform/modules/alarms
-      - /aws/terraform/modules/cluster
-      - /aws/terraform/modules/edge
-      - /aws/terraform/modules/ingestion
-      - /aws/terraform/modules/registry
-      - /aws/terraform/modules/service
       - /aws/terraform/components/cache
+      - /aws/terraform/components/cluster
       - /aws/terraform/components/database
       - /aws/terraform/components/db-rotation
+      - /aws/terraform/components/edge
+      - /aws/terraform/components/ingestion
       - /aws/terraform/components/nat-scheduler
       - /aws/terraform/components/network
+      - /aws/terraform/components/registry
       - /aws/terraform/components/security
+      - /aws/terraform/components/services
       - /aws/terraform/components/storage
     patterns:
       - '*'
