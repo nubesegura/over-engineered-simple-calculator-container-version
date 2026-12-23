@@ -144,7 +144,7 @@ def test_every_check_passes_on_a_ready_dev_account(world: World, aws_tree: Path)
         "artifacts bucket",
     ]
     assert len(report.warnings) == 1
-    assert "ALB-LOGS-OFF" in report.warnings[0]
+    assert "cannot be read" in report.warnings[0]
 
 
 @pytest.mark.parametrize("value", ["Terraform", "x"])
@@ -444,7 +444,7 @@ def test_main_prints_ok_lines_and_warnings_and_returns_zero(
     captured = capsys.readouterr()
     assert code == 0
     assert "front check certificate: ok" in captured.out
-    assert "::warning::ALB access logs are off" in captured.out
+    assert "::warning::the ALB access-logs SSM parameter" in captured.out
     for value in (FAKE_ACCOUNT, BUCKET, POOL, CLIENT, ROLE, CERT_ARN):
         assert all(
             value in line for line in captured.out.splitlines() if value in line and line.startswith("::add-mask::")

@@ -88,10 +88,10 @@ def test_the_app_gets_outputs_runtime_values_and_the_certificate_ssm_name(aws_tr
     assert result.parameters["VpcId"] == fake_outputs()["VpcId"]
     assert result.parameters["ApiCertificateArn"] == "/oecalc/dev/api-certificate-arn"
     assert result.parameters["WebAclArn"] == ""
-    assert result.parameters["AlbAccessLogsBucketSsmName"] == ""
+    assert result.parameters["AlbAccessLogsBucketSsmName"] == "/addons/org/elb-logs/bucket-name"
     for name in ("MigrateTaskDefinitionArn", "NatSchedulerFunctionName", "DefaultSecurityGroupId", "NatOnSchedule"):
         assert name not in result.parameters
-    assert "ALB access logs off" in " ".join(result.summary)
+    assert "ALB access logs off" not in " ".join(result.summary)
 
 
 def test_the_tags_come_from_the_parameter_file(aws_tree: Path) -> None:

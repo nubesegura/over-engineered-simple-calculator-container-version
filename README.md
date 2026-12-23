@@ -7,9 +7,9 @@ and serves the API.
 
 ## Status
 
-- `dev`: deployed with CloudFormation on 2026-12-17, verified end to end, and destroyed with the Destroy DEV workflow on 2026-12-21. Nothing of this repository is running in `dev` now, and `dev` API traffic goes to the `sls` backend (weights kept in shared-resources).
-- `prod`: never deployed.
-- Next: the following deployment is planned with Terraform and Terragrunt on shared central modules, as a separate spec; the CloudFormation templates here describe what was deployed and verified.
+- `dev`: deployed with Terraform and Terragrunt (13 units, alarms included). The services, the database migration and a CSV ingestion are verified; the cache and an authenticated request are not yet. The application secret does not rotate in `dev` today. `dev` API traffic has not been moved to this backend (weights kept in shared-resources).
+- `prod`: never deployed; defined in CloudFormation.
+- The Terraform destroy of the Destroy DEV workflow is written but has not been run yet.
 
 ## What is here
 
@@ -17,16 +17,16 @@ and serves the API.
   Balancer. The load balancer verifies the Cognito ID token before a request reaches a service.
 - A read cache of calculation results (ElastiCache for Redis, one node) used by the calculation services.
 - A CSV ingestion job: a file dropped in `incoming/` of the ingestion bucket starts one Fargate task through EventBridge.
-- A PostgreSQL database (Single-AZ, private). Services use a limited application user whose credential rotates every 3 days;
+- A PostgreSQL database (Single-AZ, private). Services use a limited application user whose credential is designed to rotate every 3 days (off in Terraform `dev` today);
   the master user is only for administration, migrations and the rotation function.
-- A one-off migration task, with its own image repository, that applies the SQL migrations before the application stack is deployed.
+- A one-off migration task, with its own image repository, that applies the SQL migrations before the application is deployed.
 - A NAT gateway that a scheduler removes from 22:00 to 08:00 (Panama time) to save cost.
 
-The infrastructure is deployed with CloudFormation from two root stacks per environment (foundation, then application) by
-GitHub Actions workflows; every change set passes a guard against unexpected replacements. Terraform with Terragrunt
-(`aws/terraform/`, cache included) is a second deployment path for `dev` only; the
-[resource mapping](docs/iac-resource-mapping.md) relates both definitions. See [technical documentation](docs/technical.md#delivery) and
-[ADR 0008](docs/adr/0008-two-root-cloudformation-deployment.md).
+The infrastructure is written twice. `dev` is deployed with Terraform and Terragrunt (`aws/terraform/`) on shared module
+blocks; CloudFormation (two root stacks per environment) is the default of the workflows and the definition of `prod`. The
+`dev` environment variable `IAC_TOOL` selects the path. See the [resource mapping](docs/iac-resource-mapping.md),
+[technical documentation](docs/technical.md#delivery), [ADR 0009](docs/adr/0009-terraform-offline-reference.md) and
+[ADR 0010](docs/adr/0010-blocks-components-and-units.md).
 
 Diagrams: [layers](docs/architect_layers.png), [components](docs/architect_components.png), [architecture scenarios](docs/architecture-scenarios.html), [workflows animation](docs/workflows-flow-animation.html), [security groups](docs/security-groups-flow.html) and [HTTP status codes](docs/http-status-codes-flow-animation.html).
 
