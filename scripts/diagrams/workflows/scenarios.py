@@ -222,7 +222,7 @@ dd(
     "dev-deploy",
     "Manual deploy of dev",
     "Run Deploy DEV from develop with the default mode deploy. CI runs first; then one deploy job in the dev GitHub environment. A Destroy DEV in progress makes it wait (same concurrency group).",
-    "dev is up to date: foundation root, migration, app root, smoke test green, prod nested policies rehearsed on dev.",
+    "dev is up to date: foundation root, postgres root and migration, app root, smoke test green, prod nested policies rehearsed on dev.",
     dep(
         D,
         "dev",
@@ -247,7 +247,7 @@ dd(
 dd(
     "dev-late",
     "Too close to the NAT off time",
-    "Deploy DEV starts less than 75 minutes before 22:00 Panama time.",
+    "Deploy DEV starts less than 100 minutes before 22:00 Panama time.",
     "Red at the front checks: the NAT would be deleted in the middle of the release. Run it again in the morning.",
     dep(D, "dev", fail=("front", 4, "front_checks.py refuses the start window.")),
 )
@@ -301,7 +301,7 @@ pp(
     "prod-deploy",
     "Manual deploy of prod",
     "Run Deploy PROD from main (mode deploy, no inputs). Required reviewers, if any, are set in the prod GitHub environment, not in this repository.",
-    "prod is up to date and protected: termination protection and stack policies on both roots and the listed nested stacks.",
+    "prod is up to date and protected: termination protection and stack policies on every root and the listed nested stacks.",
     dep(P, "prod", notes={"run": "The dev-only rehearsal step is skipped."}),
 )
 pp(
@@ -377,7 +377,7 @@ ds(
     "x-destroy",
     "Destroy dev",
     "mode destroy and the repository name typed in confirm. Waits for a running deploy of dev (same concurrency group).",
-    "dev is empty: NAT off, bucket emptied, app root then foundation root deleted, pending secrets freed, leftover check green.",
+    "dev is empty: NAT off, bucket emptied, app, postgres and foundation roots deleted (history kept), pending secrets freed, leftover check green.",
     "destroy",
 )
 ds(

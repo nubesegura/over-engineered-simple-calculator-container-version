@@ -1,0 +1,394 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Night stop nested stack of the app root, dev only: EventBridge Scheduler sets the desired count of the five
+  services to 0 at night and back in the morning through the ECS API (universal target, no function), and a
+  CloudWatch mute rule silences the alarms that the stopped services raise.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type; this stack exists only in dev (condition of the app root)
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+  PermissionsBoundaryName:
+    Type: String
+    Description: Name of the baseline IAM permissions boundary policy attached to every role
+    AllowedPattern: ^iamp-[a-z0-9]+-baseline-boundary-org$
+
+  KmsKeyArn:
+    Type: String
+    Description: ARN of the environment key (the dead-letter queue uses it)
+
+  DeadLetterQueueArn:
+    Type: String
+    Description: ARN of the dead-letter queue of the night schedules
+
+  ClusterArn:
+    Type: String
+    Description: ARN of the ECS cluster
+
+  ServiceNameAdd:
+    Type: String
+    Description: Name of the add service
+
+  ServiceNameSub:
+    Type: String
+    Description: Name of the sub service
+
+  ServiceNameMul:
+    Type: String
+    Description: Name of the mul service
+
+  ServiceNameDiv:
+    Type: String
+    Description: Name of the div service
+
+  ServiceNameHistory:
+    Type: String
+    Description: Name of the history service
+
+  ServiceDesiredCount:
+    Type: Number
+    Description: Tasks of each service when the start schedules bring them back
+    MinValue: 1
+
+  ServicesStopSchedule:
+    Type: String
+    Description: Cron expression that sets every service to 0 tasks
+
+  ServicesStartSchedule:
+    Type: String
+    Description: Cron expression that sets every service back to ServiceDesiredCount
+
+  NatTimeZone:
+    Type: String
+    Description: Time zone of the night schedules and of the mute rule
+
+  AlarmMuteSchedule:
+    Type: String
+    Description: Cron expression (five fields) that starts the night mute of the alarm actions
+
+  AlarmMuteDuration:
+    Type: String
+    Description: Length of the night mute (ISO 8601 duration)
+
+  HealthyHostsAlarmNameAdd:
+    Type: String
+    Description: Name of the healthy hosts alarm of add
+
+  HealthyHostsAlarmNameSub:
+    Type: String
+    Description: Name of the healthy hosts alarm of sub
+
+  HealthyHostsAlarmNameMul:
+    Type: String
+    Description: Name of the healthy hosts alarm of mul
+
+  HealthyHostsAlarmNameDiv:
+    Type: String
+    Description: Name of the healthy hosts alarm of div
+
+  HealthyHostsAlarmNameHistory:
+    Type: String
+    Description: Name of the healthy hosts alarm of history
+
+  Alb5xxAlarmName:
+    Type: String
+    Description: Name of the load balancer 5XX alarm
+
+Resources:
+  # No iam:PassRole: a change of the desired count passes no role.
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${StrippedRegion}-${Context}-ecs-service-schedules-${EnvironmentType}"
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${PermissionsBoundaryName}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default"
+      Policies:
+        - PolicyName: !Sub "iamp-${StrippedRegion}-${Context}-ecs-service-schedules-${EnvironmentType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ChangeTheDesiredCountOfTheServices
+                Effect: Allow
+                Action: ecs:UpdateService
+                Resource:
+                - !Sub
+                  - "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/${ServiceNameAdd}"
+                  - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+                - !Sub
+                  - "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/${ServiceNameSub}"
+                  - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+                - !Sub
+                  - "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/${ServiceNameMul}"
+                  - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+                - !Sub
+                  - "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/${ServiceNameDiv}"
+                  - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+                - !Sub
+                  - "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/${ServiceNameHistory}"
+                  - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+              - Sid: SendFailedSchedulesToDeadLetterQueue
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !Ref DeadLetterQueueArn
+              - Sid: UseEnvironmentKeyForQueue
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "sqs.${AWS::Region}.${AWS::URLSuffix}"
+
+  StopScheduleAdd:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-add-stop-${EnvironmentType}"
+      Description: Stop the add service at night
+      ScheduleExpression: !Ref ServicesStopSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameAdd}","DesiredCount":0}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StartScheduleAdd:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-add-start-${EnvironmentType}"
+      Description: Start the add service in the morning
+      ScheduleExpression: !Ref ServicesStartSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameAdd}","DesiredCount":${ServiceDesiredCount}}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StopScheduleSub:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-sub-stop-${EnvironmentType}"
+      Description: Stop the sub service at night
+      ScheduleExpression: !Ref ServicesStopSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameSub}","DesiredCount":0}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StartScheduleSub:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-sub-start-${EnvironmentType}"
+      Description: Start the sub service in the morning
+      ScheduleExpression: !Ref ServicesStartSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameSub}","DesiredCount":${ServiceDesiredCount}}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StopScheduleMul:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-mul-stop-${EnvironmentType}"
+      Description: Stop the mul service at night
+      ScheduleExpression: !Ref ServicesStopSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameMul}","DesiredCount":0}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StartScheduleMul:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-mul-start-${EnvironmentType}"
+      Description: Start the mul service in the morning
+      ScheduleExpression: !Ref ServicesStartSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameMul}","DesiredCount":${ServiceDesiredCount}}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StopScheduleDiv:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-div-stop-${EnvironmentType}"
+      Description: Stop the div service at night
+      ScheduleExpression: !Ref ServicesStopSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameDiv}","DesiredCount":0}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StartScheduleDiv:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-div-start-${EnvironmentType}"
+      Description: Start the div service in the morning
+      ScheduleExpression: !Ref ServicesStartSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameDiv}","DesiredCount":${ServiceDesiredCount}}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StopScheduleHistory:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-history-stop-${EnvironmentType}"
+      Description: Stop the history service at night
+      ScheduleExpression: !Ref ServicesStopSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameHistory}","DesiredCount":0}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  StartScheduleHistory:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "evs-${StrippedRegion}-${Context}-ecs-history-start-${EnvironmentType}"
+      Description: Start the history service in the morning
+      ScheduleExpression: !Ref ServicesStartSchedule
+      ScheduleExpressionTimezone: !Ref NatTimeZone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ecs:updateService"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub
+          - '{"Cluster":"${Cluster}","Service":"${ServiceNameHistory}","DesiredCount":${ServiceDesiredCount}}'
+          - Cluster: !Select [1, !Split ["/", !Ref ClusterArn]]
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !Ref DeadLetterQueueArn
+
+  # When the mute ends, CloudWatch runs the action of an alarm whose state differs from the one at its start.
+  NightMuteRule:
+    Type: AWS::CloudWatch::AlarmMuteRule
+    Properties:
+      Name: !Sub "amr-${StrippedRegion}-${Context}-ecs-night-${EnvironmentType}"
+      Description: Healthy host and load balancer 5XX alarms muted while the services are stopped
+      Rule:
+        Schedule:
+          Expression: !Ref AlarmMuteSchedule
+          Duration: !Ref AlarmMuteDuration
+          Timezone: !Ref NatTimeZone
+      MuteTargets:
+        AlarmNames:
+          - !Ref HealthyHostsAlarmNameAdd
+          - !Ref HealthyHostsAlarmNameDiv
+          - !Ref HealthyHostsAlarmNameHistory
+          - !Ref HealthyHostsAlarmNameMul
+          - !Ref HealthyHostsAlarmNameSub
+          - !Ref Alb5xxAlarmName

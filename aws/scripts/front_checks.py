@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """Read-only front checks of the deploy workflow (design annex A3). Nothing is created or changed.
 
-    python aws/scripts/front_checks.py --env dev|prod [--bucket] [--require-secrets] [--profile P]
+    python aws/scripts/front_checks.py --env dev|prod [--bucket] [--require-secrets] [--history-owner] [--profile P]
 
 Always: (1) `IAC_TOOL` is unset or `cloudformation` (`terraform`: dev only,
 without check 6); (2) the verified account equals `AWS_ACCOUNT_ID` when
 that variable is set; (3) the baseline permissions boundary policy exists; (4) the API certificate named by
 SSM exists and is ISSUED; (5) the Cognito values are present in the environment (`COGNITO_USER_POOL_ID`,
 `COGNITO_APP_CLIENT_ID`: presence only, never printed); (6) the names of `mustNotExist` are free, checked only
-while the root stack that creates them does not exist (secrets also with planned deletion); (7) dev: no
-start within 75 minutes (Terraform path: 100) before the nightly NAT off
-time (A13); (8) prod: FinOps/budget record
+while the root stack that creates them does not exist (secrets also with planned deletion; the application secret
+belongs to the postgres root and is skipped with `DATA_STORE=dynamodb`); (7) dev: no
+start within 100 minutes before the nightly NAT off time, either tool (A13); (8) prod: FinOps/budget record
 (`PROD_FINOPS_BUDGET_RECORD`), nested policy rehearsal (`PROD_NESTED_POLICY_REHEARSAL`) and, after 2027-03-31,
 a non-empty web ACL (A15).
 `--bucket` (deploy): the SAM artifacts bucket named by SSM resolves, belongs to the verified account and lives in
 us-east-2. `--require-secrets`: `ROLE_ARN` and `AWS_ACCOUNT_ID` are non-empty (S2). Warnings (ALB access logs
-off, ALB-log SSM name unreadable; CloudFormation path only) never fail the run. Every check runs even after a
-failure; exit code 0 when every check passes, 1 otherwise.
+off, ALB-log SSM name unreadable; CloudFormation path only) never fail the run.
+`--history-owner` (deploy only, never a destroy; only where the environment has a history root): the history table
+and key alias, when they exist, belong to the tool of `IAC_TOOL`: held by the history stack (CloudFormation), or
+by the state of the history-store unit and by no stack (Terraform). The state is never printed.
+Every check runs even after a failure; exit code 0 when every check passes, 1 otherwise.
 
 No message holds an account id, an ARN, a bucket name or a Cognito value: values are masked before use.
 """
@@ -24,6 +27,7 @@ No message holds an account id, an ARN, a bucket name or a Cognito value: values
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -50,6 +54,7 @@ from iac_common import (
     read_registry,
     redact,
     require_environment,
+    root_names,
     root_stack_name,
 )
 from mask import Masker
@@ -57,10 +62,22 @@ from mask import Masker
 BUCKET_REGION = "us-east-2"
 ADDONS_ACTION = "owner action: account add-ons"
 BASELINE_ACTION = "owner action: account baseline"
-NAT_GUARD_MINUTES = 75
-# The Terraform job may run longer, and it must end before the services stop at night.
-TERRAFORM_NAT_GUARD_MINUTES = 100
+# A run of either tool must end before the services stop at night.
+NAT_GUARD_MINUTES = 100
 WAF_DEADLINE = date(2027, 3, 31)
+STATE_BUCKET_PARAMETER = "/addons/org/tfstate/bucket-name"
+# CloudFormation resource type -> Terraform resource type of what must have one owner.
+HISTORY_TYPES = {"AWS::DynamoDB::Table": "aws_dynamodb_table", "AWS::KMS::Alias": "aws_kms_alias"}
+ADOPT_BY_CLOUDFORMATION = (
+    "To move it to CloudFormation, with no deploy in between: destroy the rest of dev, remove the history-store "
+    "resources from the Terraform state, import table, key and alias into the history stack with an import change set, "
+    "detect drift, then set IAC_TOOL. If the history stack was deleted by hand and CloudFormation stays the tool, "
+    "only the import change set and the drift detection are needed"
+)
+ADOPT_BY_TERRAFORM = (
+    "To move it to Terraform: destroy the environment, delete the history stack (the resources stay), import them "
+    "into the history-store unit, plan without replacement, then set IAC_TOOL"
+)
 COGNITO_VARIABLES = ("COGNITO_USER_POOL_ID", "COGNITO_APP_CLIENT_ID")
 _CRON_TIME = re.compile(r"^cron\(\s*(\d{1,2})\s+(\d{1,2})\s")
 
@@ -265,7 +282,7 @@ def _alias_exists(kms: Any, alias: str) -> bool:
         token = page.get("NextMarker")
 
 
-def check_names_free(env: str, factory: ClientFactory, aws_root: Path) -> None:
+def check_names_free(env: str, factory: ClientFactory, aws_root: Path, *, postgres: bool = True) -> None:
     """The mustNotExist names are absent; a root that exists already owns its names, so it is skipped."""
     registry = read_registry(aws_root)
     entry = _entry(env, aws_root)
@@ -274,9 +291,10 @@ def check_names_free(env: str, factory: ClientFactory, aws_root: Path) -> None:
     cfn = factory("cloudformation", region)
     found: list[str] = []
     try:
-        if not _stack_exists(cfn, root_stack_name(entry, "foundation")):
+        if postgres and not _stack_exists(cfn, root_stack_name(entry, "postgres")):
             secrets = factory("secretsmanager", region)
             found += [f"secret {n}" for n in names.get("secrets", []) if _secret_names(secrets, n)]
+        if not _stack_exists(cfn, root_stack_name(entry, "foundation")):
             kms = factory("kms", region)
             found += [f"alias {n}" for n in names.get("kmsAliases", []) if _alias_exists(kms, n)]
         if not _stack_exists(cfn, root_stack_name(entry, "app")):
@@ -300,8 +318,88 @@ def check_names_free(env: str, factory: ClientFactory, aws_root: Path) -> None:
         )
 
 
-def check_nat_off_time(env: str, aws_root: Path, clock: Clock, minutes: int = NAT_GUARD_MINUTES) -> None:
-    """Dev only: refuse to start within `minutes` before the nightly NAT off time (A13)."""
+def _existing_history(factory: ClientFactory, region: str) -> set[tuple[str, str]]:
+    """(CloudFormation type, name) of the history table and key alias that exist in the account."""
+    suffix = f"{region.replace('-', '')}-oecalc-ecs-history-dev"
+    table, alias = f"tb-{suffix}", f"alias/kms-{suffix}"
+    found: set[tuple[str, str]] = set()
+    try:
+        factory("dynamodb", region).describe_table(TableName=table)
+        found.add(("AWS::DynamoDB::Table", table))
+    except ClientError as exc:
+        if error_code(exc) != "ResourceNotFoundException":
+            raise
+    if _alias_exists(factory("kms", region), alias):
+        found.add(("AWS::KMS::Alias", alias))
+    return found
+
+
+def _held_by_stack(cfn: Any, stack: str) -> set[tuple[str, str]]:
+    if not _stack_exists(cfn, stack):
+        return set()
+    return {
+        (item["ResourceType"], item.get("PhysicalResourceId", ""))
+        for item in cfn.describe_stack_resources(StackName=stack)["StackResources"]
+        if item.get("ResourceStatus") not in ("DELETE_COMPLETE", "DELETE_SKIPPED")
+    }
+
+
+def _held_by_state(factory: ClientFactory, region: str, key: str, account: str, masker: Masker) -> set[tuple[str, str]]:
+    """What the Terraform state object holds; no object holds nothing, any other problem fails."""
+    types = {terraform: cloudformation for cloudformation, terraform in HISTORY_TYPES.items()}
+    try:
+        bucket = str(factory("ssm", region).get_parameter(Name=STATE_BUCKET_PARAMETER)["Parameter"]["Value"]).strip()
+        masker.mask(bucket, always=True)
+        body = factory("s3", region).get_object(Bucket=bucket, Key=key, ExpectedBucketOwner=account)["Body"].read()
+        return {
+            (types[resource["type"]], instance["attributes"]["name"])
+            for resource in json.loads(body)["resources"]
+            if resource["mode"] == "managed" and resource["type"] in types
+            for instance in resource["instances"]
+        }
+    except ClientError as exc:
+        if error_code(exc) == "NoSuchKey":
+            return set()
+        problem = error_code(exc)
+    except (BotoCoreError, ValueError, KeyError, TypeError) as exc:
+        problem = type(exc).__name__
+    raise FrontCheckError(f"cannot read the Terraform state of the history-store unit ({problem})")
+
+
+def check_history_owner(
+    env: str, factory: ClientFactory, account: str, environ: Mapping[str, str], masker: Masker, aws_root: Path
+) -> None:
+    """The existing history table and alias belong to the tool that is about to deploy."""
+    entry = _entry(env, aws_root)
+    if "history" not in root_names(entry):
+        return
+    region = str(entry["region"])
+    stack = root_stack_name(entry, "history")
+    existing = _existing_history(factory, region)
+    if not existing:
+        return
+    held = _held_by_stack(factory("cloudformation", region), stack)
+
+    def refuse(items: set[tuple[str, str]], reason: str, steps: str) -> None:
+        if items:
+            names = ", ".join(sorted(name for _, name in items))
+            raise FrontCheckError(f"history ownership: {names} {reason}; nothing was changed. {steps}")
+
+    if environ.get("IAC_TOOL", "").strip() != "terraform":
+        refuse(existing - held, f"exists outside the history stack {stack}", ADOPT_BY_CLOUDFORMATION)
+        return
+    refuse(existing & held, f"belongs to the CloudFormation history stack {stack}", ADOPT_BY_TERRAFORM)
+    repository = read_registry(aws_root)["repository"]
+    key = f"{repository}/{env}/history-store/terraform.tfstate"
+    refuse(
+        existing - _held_by_state(factory, region, key, account, masker),
+        "exists but the history-store state does not hold it",
+        f"Import it into the history-store unit, or: {ADOPT_BY_CLOUDFORMATION}",
+    )
+
+
+def check_nat_off_time(env: str, aws_root: Path, clock: Clock) -> None:
+    """Dev only: refuse to start within NAT_GUARD_MINUTES before the nightly NAT off time (A13)."""
     if env != "dev":
         return
     parameters = _parameters(env, aws_root)
@@ -315,10 +413,10 @@ def check_nat_off_time(env: str, aws_root: Path, clock: Clock, minutes: int = NA
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise FrontCheckError("NatTimeZone is not a known time zone") from exc
     off = now.replace(hour=int(match.group(2)), minute=int(match.group(1)), second=0, microsecond=0)
-    if off - timedelta(minutes=minutes) <= now < off:
+    if off - timedelta(minutes=NAT_GUARD_MINUTES) <= now < off:
         raise FrontCheckError(
             f"the deploy would run into the nightly NAT shutdown ({off:%H:%M} {parameters['NatTimeZone']}): "
-            f"start it more than {minutes} minutes before, or after the NAT is back on"
+            f"start it more than {NAT_GUARD_MINUTES} minutes before, or from {off:%H:%M}"
         )
 
 
@@ -365,6 +463,7 @@ def run_checks(
     masker: Masker,
     bucket: bool = False,
     require_secrets: bool = False,
+    history_owner: bool = False,
     aws_root: Path = AWS_ROOT,
     clock: Clock = _now,
 ) -> Report:
@@ -389,9 +488,7 @@ def run_checks(
         attempt("secrets present", lambda: check_secrets_present(environ))
     attempt("cognito values", lambda: check_cognito(environ, masker))
     if env == "dev":
-        terraform = environ.get("IAC_TOOL", "").strip() == "terraform"
-        minutes = TERRAFORM_NAT_GUARD_MINUTES if terraform else NAT_GUARD_MINUTES
-        attempt("NAT off time", lambda: check_nat_off_time(env, aws_root, clock, minutes))
+        attempt("NAT off time", lambda: check_nat_off_time(env, aws_root, clock))
     try:
         account = verified_account(factory, masker)
         boundary = boundary_name(env, aws_root)
@@ -403,7 +500,10 @@ def run_checks(
     attempt("certificate", lambda: check_certificate(env, factory, masker, aws_root))
     # Terraform owns these names through its state and has no root stacks to tell a first deploy from a later one.
     if environ.get("IAC_TOOL", "").strip() != "terraform":
-        attempt("reserved names", lambda: check_names_free(env, factory, aws_root))
+        postgres = environ.get("DATA_STORE", "").strip() != "dynamodb"
+        attempt("reserved names", lambda: check_names_free(env, factory, aws_root, postgres=postgres))
+    if history_owner:
+        attempt("history owner", lambda: check_history_owner(env, factory, account, environ, masker, aws_root))
     if bucket:
         parameter = str(read_registry(aws_root)["artifactsBucketParameter"])
         attempt("artifacts bucket", lambda: check_artifacts_bucket(factory, account, parameter, masker))
@@ -427,6 +527,7 @@ def main(
     parser.add_argument("--env", required=True, choices=ENVIRONMENTS)
     parser.add_argument("--bucket", action="store_true", help="also check the SAM artifacts bucket")
     parser.add_argument("--require-secrets", action="store_true", help="ROLE_ARN and AWS_ACCOUNT_ID must be set")
+    parser.add_argument("--history-owner", action="store_true", help="deploy only: one owner of the history table")
     parser.add_argument("--profile")
     try:
         args = parser.parse_args(argv)
@@ -443,6 +544,7 @@ def main(
             masker=masker,
             bucket=args.bucket,
             require_secrets=args.require_secrets,
+            history_owner=args.history_owner,
             aws_root=aws_root,
             clock=clock,
         )

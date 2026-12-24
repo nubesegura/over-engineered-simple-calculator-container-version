@@ -205,7 +205,7 @@ class Scene:
             self.cfn.templates[change_set_id] = child_text(logical_id)
         self.path = packaged_root(tmp_path / "packaged.yaml", urls)
 
-    def verify(self, kind: str = "CREATE", bucket: str | None = BUCKET) -> None:
+    def verify(self, kind: str = "CREATE", bucket: str | None = BUCKET, absent: frozenset[str] = frozenset()) -> None:
         cfn_package.verify_nested_integrity(
             self.cfn,
             self.s3,
@@ -214,6 +214,7 @@ class Scene:
             packaged_template=self.path,
             change_set_type=kind,
             bucket=bucket,
+            absent=absent,
         )
 
 
@@ -297,6 +298,15 @@ def test_a_create_needs_a_nested_change_set_for_every_declared_stack(scene: Scen
     with pytest.raises(ScriptError, match="AppStack"):
         scene.verify("CREATE")
     assert len(scene.cfn.deleted) == 1
+
+
+def test_a_create_does_not_require_a_stack_the_registry_keeps_out_of_the_environment(scene: Scene) -> None:
+    nested = [{"logicalId": "DataStack"}, {"logicalId": "AppStack", "environments": ["dev"]}]
+    registry = {"roots": {"app": {"nestedStacks": nested}}}
+    assert cfn_package.excluded_nested(registry, "app", "dev") == frozenset()
+    scene.cfn.nested = scene.cfn.nested[:3]
+    scene.verify("CREATE", absent=cfn_package.excluded_nested(registry, "app", "prod"))
+    assert scene.cfn.deleted == []
 
 
 def test_an_update_may_leave_unchanged_nested_stacks_out(scene: Scene) -> None:

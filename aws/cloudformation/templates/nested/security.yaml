@@ -126,7 +126,6 @@ Resources:
             Principal:
               Service:
                 - cloudwatch.amazonaws.com
-                - events.amazonaws.com
                 - scheduler.amazonaws.com
             Action:
               - kms:GenerateDataKey*
@@ -135,6 +134,17 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
+          # Dev key only: EventBridge cannot publish to an encrypted topic when its key statement has a source
+          # condition. The topic policy still limits who publishes.
+          - Sid: EventBridgeToEncryptedTopics
+            Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+            Action:
+              - kms:GenerateDataKey*
+              - kms:Decrypt
+            Resource: "*"
       Tags:
         - Key: Name
           Value: !Sub "kms-${StrippedRegion}-${Context}-ecs-data-${EnvironmentType}"

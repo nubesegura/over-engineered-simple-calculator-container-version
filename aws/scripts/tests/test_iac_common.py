@@ -54,12 +54,14 @@ def test_json_files_must_be_objects(tmp_path: Path) -> None:
     assert iac_common.read_json_object(tmp_path / "c.json", "thing") == {"a": 1}
 
 
-def test_the_registry_names_both_roots_and_the_samconfig_sections() -> None:
+def test_the_registry_names_the_roots_of_an_environment_and_the_samconfig_sections() -> None:
     registry = iac_common.read_registry()
     entry = iac_common.environment_entry(registry, "dev")
     assert iac_common.root_stack_name(entry, "foundation") == "stk-useast2-oecalc-ecs-foundation-dev"
     assert iac_common.root_stack_name(entry, "app") == "stk-useast2-oecalc-ecs-app-dev"
-    assert [iac_common.sam_config_env("prod", root) for root in iac_common.ROOTS] == ["prod", "prod-app"]
+    assert [root for root in iac_common.root_names(entry) if root in ("foundation", "app")] == ["foundation", "app"]
+    assert [iac_common.sam_config_env("prod", root) for root in ("foundation", "app")] == ["prod", "prod-app"]
+    assert iac_common.sam_config_env("dev", "history") == "dev-history"
     with pytest.raises(ScriptError, match="not in the stack registry"):
         iac_common.root_stack_name(entry, "edge")
     with pytest.raises(ScriptError, match="staging"):

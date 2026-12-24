@@ -13,13 +13,9 @@
       "Resource": [
         "LogicalResourceId/SecurityStack",
         "LogicalResourceId/StorageStack",
-        "LogicalResourceId/DatabaseStack",
-        "LogicalResourceId/RotationStack",
         "LogicalResourceId/KeyProd",
         "LogicalResourceId/KeyAliasProd",
-        "LogicalResourceId/DbInstanceProd",
-        "LogicalResourceId/IngestBucketProd",
-        "LogicalResourceId/AppSecretProd"
+        "LogicalResourceId/IngestBucketProd"
       ]
     }
   ]

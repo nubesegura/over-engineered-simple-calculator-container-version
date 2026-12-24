@@ -5,11 +5,12 @@ name: Destroy DEV
 #   2. mode "destroy" needs the repository name typed in "confirm";
 #   3. it runs only from develop (the dev branch) with the dev GitHub environment and the dev AWS account;
 #   4. there is no destroy workflow for prod.
-# The order of the teardown (NAT off, bucket emptied, app root, foundation root, leftover check) is in aws/scripts/cfn_destroy.py.
+# The order of the teardown (NAT off, bucket emptied, app root, postgres root, foundation root, leftover check) is in
+# aws/scripts/cfn_destroy.py. The history root (history table, its key and alias) is kept by both tools.
 # With the variable IAC_TOOL = terraform the units of aws/terraform are destroyed instead: NAT off first, then the units in
 # the reverse of the apply order of deploy.yml, each with a saved destroy plan that may only delete. The history-store unit
 # is in no list: the history table and its key are kept.
-# Scope "unused-store" (terraform and DATA_STORE=dynamodb only) removes just the PostgreSQL units of a running environment.
+# Scope "unused-store" (DATA_STORE=dynamodb only) removes just the PostgreSQL parts of a running environment.
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +26,7 @@ on:
         type: string
         required: false
       scope:
-        description: "environment = everything but the history table (default); unused-store = only the unused PostgreSQL units"
+        description: "environment = everything but the history table (default); unused-store = only the unused PostgreSQL parts"
         type: choice
         options:
           - environment
@@ -62,15 +63,14 @@ jobs:
     env:
       IAC_TOOL: ${{ vars.IAC_TOOL || 'cloudformation' }}
       DATA_STORE_VARIABLE: ${{ vars.DATA_STORE || 'postgres' }} # only checked
-      # What the unit files read: always dynamodb, so that no destroy needs the outputs of a PostgreSQL unit.
+      # What the Terraform unit files read: always dynamodb, so that no destroy needs the outputs of a PostgreSQL unit.
       DATA_STORE: dynamodb
     steps:
       - name: Reject an unsupported IaC selector
         run: |
-          selection="$DATA_STORE_VARIABLE:$IAC_TOOL"
           if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL" != "terraform" ] ||
-            { [ "$DATA_STORE_VARIABLE" != "postgres" ] && [ "$selection" != "dynamodb:terraform" ]; }; then
-            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default. DATA_STORE is postgres (default), or dynamodb with terraform."
+            { [ "$DATA_STORE_VARIABLE" != "postgres" ] && [ "$DATA_STORE_VARIABLE" != "dynamodb" ]; }; then
+            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default. DATA_STORE is postgres (default) or dynamodb."
             exit 1
           fi
 
@@ -151,12 +151,32 @@ jobs:
         if: ${{ env.IAC_TOOL == 'cloudformation' }}
         env:
           MODE: ${{ inputs.mode }}
+          SCOPE: ${{ inputs.scope }}
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: |
-          python aws/scripts/cfn_destroy.py --env dev --mode "$MODE"
+          # Scope environment stops before the foundation: one session lasts one hour.
+          FLAGS=(--half first)
+          if [ "$SCOPE" = "unused-store" ]; then FLAGS=(--unused-store); fi
+          python aws/scripts/cfn_destroy.py --env dev --mode "$MODE" "${FLAGS[@]}"
           if [ "$MODE" != "destroy" ]; then
             echo "Nothing was destroyed. To destroy, run this workflow again with mode destroy and the repository name in confirm."
           fi
+
+      - name: "CloudFormation: renew the credentials for the foundation"
+        if: ${{ env.IAC_TOOL == 'cloudformation' && inputs.mode == 'destroy' && inputs.scope == 'environment' }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: gha-destroy-dev-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: "CloudFormation: destroy the foundation"
+        if: ${{ env.IAC_TOOL == 'cloudformation' && inputs.mode == 'destroy' && inputs.scope == 'environment' }}
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: python aws/scripts/cfn_destroy.py --env dev --mode destroy --half last
 
       # -- Terraform path ------------------------------------------------------------------------------------------
 

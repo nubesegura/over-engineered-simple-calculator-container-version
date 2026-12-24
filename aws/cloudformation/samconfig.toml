@@ -1,5 +1,6 @@
 # SAM CLI configuration (CloudFormation path). One section per environment and root stack, same keys.
-# `dev` and `prod` build and validate the foundation root; `dev-app` and `prod-app` the app root.
+# `dev` and `prod` build and validate the foundation root; `dev-app` and `prod-app` the app root;
+# `dev-postgres` and `prod-postgres` the postgres root; `dev-history` the history root, which prod does not have.
 # Parameters, tags and stack names come from parameters/<env>-us-east-2.json and templates/stacks.json,
 # never from here. There is no deploy section: every deployment is a guarded change set created by the
 # deploy script.
@@ -22,6 +23,36 @@ template_file = "templates/root-foundation.yaml"
 lint = true
 
 [dev.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/dev"
+
+[dev-history.global.parameters]
+region = "us-east-2"
+
+[dev-history.build.parameters]
+template_file = "templates/root-history.yaml"
+cached = false
+parallel = false
+
+[dev-history.validate.parameters]
+template_file = "templates/root-history.yaml"
+lint = true
+
+[dev-history.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/dev"
+
+[dev-postgres.global.parameters]
+region = "us-east-2"
+
+[dev-postgres.build.parameters]
+template_file = "templates/root-postgres.yaml"
+cached = false
+parallel = false
+
+[dev-postgres.validate.parameters]
+template_file = "templates/root-postgres.yaml"
+lint = true
+
+[dev-postgres.package.parameters]
 s3_prefix = "over-engineered-simple-calculator-container-version/dev"
 
 [dev-app.global.parameters]
@@ -52,6 +83,21 @@ template_file = "templates/root-foundation.yaml"
 lint = true
 
 [prod.package.parameters]
+s3_prefix = "over-engineered-simple-calculator-container-version/prod"
+
+[prod-postgres.global.parameters]
+region = "us-east-2"
+
+[prod-postgres.build.parameters]
+template_file = "templates/root-postgres.yaml"
+cached = false
+parallel = false
+
+[prod-postgres.validate.parameters]
+template_file = "templates/root-postgres.yaml"
+lint = true
+
+[prod-postgres.package.parameters]
 s3_prefix = "over-engineered-simple-calculator-container-version/prod"
 
 [prod-app.global.parameters]

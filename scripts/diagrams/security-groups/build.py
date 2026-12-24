@@ -46,12 +46,13 @@ CFN = REPO / "aws" / "cloudformation"
 NESTED = CFN / "templates" / "nested"
 DEPLOY = REPO / "aws" / "scripts" / "cfn_deploy.py"
 PAGE = REPO / "docs" / "security-groups-flow.html"
-AS_OF = "2026-12-18"
+AS_OF = "2026-12-24"
 TEMPLATES = {"network": NESTED / "network.yaml", "cache": NESTED / "cache.yaml"}
 STACK_OF = {"network": "NetworkStack", "cache": "CacheStack"}
 SOURCES = (
     "aws/cloudformation/templates/nested (network, cache, edge, services, ingestion, rotation, database, cluster), "
-    "aws/cloudformation/templates/root-foundation.yaml, aws/cloudformation/parameters (dev, prod), "
+    "aws/cloudformation/templates/stacks.json, root-foundation.yaml and root-postgres.yaml, "
+    "aws/cloudformation/parameters (dev, prod), "
     "aws/scripts/cfn_deploy.py, docs/architecture.md, docs/technical.md, docs/adr"
 )
 LIMITS = {"nodes": 14, "steps": 9}
@@ -209,14 +210,13 @@ def subnet_check(src: Source) -> None:
 
 
 # ---------------------------------------------------------------- rules
-def port_value(src: Source, value: Any, root: Source, stack: str) -> int:
+def port_value(src: Source, value: Any, roots: dict[str, Source], stack: str) -> int:
     if isinstance(value, dict) and "Ref" in value:
         name = value["Ref"]
+        root = roots[stack]
         passed = root.data["Resources"][stack]["Properties"].get("Parameters", {})
         if name in passed:
-            raise BuildError(
-                f"root-foundation.yaml passes {name} to {stack}: teach build.py to resolve it"
-            )
+            raise BuildError(f"{root.rel} passes {name} to {stack}: teach build.py to resolve it")
         return int(src.data["Parameters"][name]["Default"])
     return int(value)
 
@@ -230,13 +230,17 @@ def group_refs(template: str, src: Source) -> dict[str, str]:
     return refs
 
 
-def check_cache_wiring(root: Source) -> None:
-    params = root.data["Resources"]["CacheStack"]["Properties"]["Parameters"]
-    if params.get("SvcSecurityGroupId") != {
-        "Fn::GetAtt": ["NetworkStack", "Outputs.SvcSecurityGroupId"]
-    }:
+def check_cache_wiring(foundation: Source, postgres: Source) -> None:
+    """The services group goes from NetworkStack to CacheStack through an output of the foundation root."""
+    output = foundation.data["Outputs"].get("SvcSecurityGroupId", {}).get("Value")
+    if output != {"Fn::GetAtt": ["NetworkStack", "Outputs.SvcSecurityGroupId"]}:
         raise BuildError(
-            "root-foundation.yaml no longer passes the services group of NetworkStack to CacheStack"
+            "root-foundation.yaml no longer outputs the services group of NetworkStack"
+        )
+    params = postgres.data["Resources"]["CacheStack"]["Properties"]["Parameters"]
+    if params.get("SvcSecurityGroupId") != {"Ref": "SvcSecurityGroupId"}:
+        raise BuildError(
+            "root-postgres.yaml no longer passes its SvcSecurityGroupId parameter to CacheStack"
         )
 
 
@@ -257,7 +261,7 @@ def describe_peer(
 
 
 def read_rules(
-    sources: dict[str, Source], root: Source, names: dict[str, str]
+    sources: dict[str, Source], roots: dict[str, Source], names: dict[str, str]
 ) -> dict[str, dict[str, Any]]:
     """Every rule of the templates, matched one to one with RULES."""
     found: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -309,7 +313,7 @@ def read_rules(
         if proto == "-1":
             ports = "all"
         else:
-            lo, hi = (port_value(src, raw[k], root, stack) for k in ("FromPort", "ToPort"))
+            lo, hi = (port_value(src, raw[k], roots, stack) for k in ("FromPort", "ToPort"))
             ports = str(lo) if lo == hi else f"{lo}-{hi}"
         out[rid] = {
             "id": rid,
@@ -558,14 +562,15 @@ def stacks_table(
 ) -> list[dict[str, Any]]:
     """Which stack creates which group and rule, and which stack or script attaches a group."""
     rows: dict[str, dict[str, Any]] = {}
+    registry = json.loads((CFN / "templates" / "stacks.json").read_text(encoding="utf-8"))
+    dev = registry["environments"]["dev"]["rootStacks"]
     root = {"cfn_deploy.py": "deploy script (aws/scripts)"}
-    app = {"EdgeStack", "ServicesStack", "IngestionStack"}
+    for kind, spec in registry["roots"].items():
+        for nested in spec["nestedStacks"]:
+            root[nested["logicalId"]] = dev[kind].removesuffix("-dev") + "-<env>"
     for name, note in STACK_NOTES.items():
-        where = root.get(name) or (
-            "stk-useast2-oecalc-ecs-app-<env>"
-            if name in app
-            else "stk-useast2-oecalc-ecs-foundation-<env>"
-        )
+        # A note may name a nested stack with a remark after it, such as "NetworkStack (...)".
+        where = root[name.split(" ", 1)[0]]
         rows[name] = {"stack": name, "root": where, "note": note, "creates": [], "attaches": []}
     for g in groups:
         if g["id"] != "default":
@@ -604,10 +609,12 @@ def privacy(text: str) -> None:
 def render() -> str:
     params = read_parameters()
     names_in = naming(params)
-    root = Source(CFN / "templates" / "root-foundation.yaml")
+    foundation = Source(CFN / "templates" / "root-foundation.yaml")
+    postgres = Source(CFN / "templates" / "root-postgres.yaml")
+    roots = {"NetworkStack": foundation, "CacheStack": postgres}
     sources = {k: Source(p) for k, p in TEMPLATES.items()}
     subnet_check(sources["network"])
-    check_cache_wiring(root)
+    check_cache_wiring(foundation, postgres)
     groups, names = read_groups(sources, names_in)
     for z in ZONES:
         if z.get("sg"):
@@ -616,7 +623,7 @@ def render() -> str:
                 raise BuildError(
                     f"zone {z['id']}: label {z['label']} is not the group name {names.get(gid)}"
                 )
-    rules = read_rules(sources, root, names)
+    rules = read_rules(sources, roots, names)
     scenes, states = build_scenes(rules)
     check_edges(rules)
     check_text_fit()

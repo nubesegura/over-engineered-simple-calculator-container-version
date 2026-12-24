@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Destroy of the dev environment, two root stacks, plan by default (design annex A4).
+"""Destroy of the dev environment, plan by default (design annex A4; spec 004 design sections 1 and 6).
 
-`--mode plan` (the default) only reads: it runs the weight check and prints what `destroy` would do.
+`--mode plan` (the default) only reads: it runs the weight check and prints what `destroy` would do and what is kept.
 `--mode destroy` runs, in this order:
 
 1. read-only check that shared-resources gives the `ecs` backend no weight in dev (A14: a weighted alias would
@@ -9,19 +9,28 @@
 2. NAT off (the scheduler function is invoked), wait until the gateway is deleted and the NAT Elastic IP is
    released;
 3. the ingestion bucket is emptied, every version and delete marker;
-4. delete the app root and wait; the foundation root is refused while the app root still exists;
+4. delete the app root, then the postgres root if it exists, waiting for each;
 5. report a GuardDuty-added VPC endpoint or security group as blocking (they keep the VPC from being deleted);
-6. delete the foundation root and wait (ECR repositories empty on delete in dev);
+6. delete the foundation root and wait (ECR repositories empty on delete in dev); it is refused while the app or
+   the postgres root exists;
 7. dev secrets left pending deletion are deleted without recovery, so the next window can reuse the names.
 
+The history root (table, key and alias) is in no delete path.
+`--half first` stops after step 4 and `--half last` runs the rest, so the workflow can renew its session between.
+
+`--unused-store` removes only PostgreSQL from a running environment: it is refused unless the deployed app root has
+the `dynamodb` data store and no service, ingest rule target or running task still reads PostgreSQL; then the
+postgres root is deleted, the migration task definitions are deregistered and step 7 runs.
+
 Mode destroy is refused from 07:00 to 08:20 America/Panama: the morning schedule would create the NAT gateway again.
+`--half last` is not: it finishes a destroy that was started outside that window.
 
 Only dev can be destroyed. The typed repository name is checked by the workflow. The baseline log bucket is
 never read or changed, and `IAC_TOOL` is not read. Identifiers are masked before use and never printed.
 
 `--tf-outputs` (Terraform path): steps 1 and 2 only; `--after-units`: task definitions deregistered, then step 7.
-With `--unused-store` (Terraform path, removal of PostgreSQL from a running environment): before the units, only the
-check that nothing uses it; after them, only the migration task definitions are deregistered.
+With `--unused-store` (Terraform path): before the units, only the check that nothing uses PostgreSQL; after them,
+only the migration task definitions are deregistered.
 
 Exit codes: 0 done; 1 refused or failed (the message names the cause, never a value).
 """
@@ -60,12 +69,15 @@ from iac_common import (
     read_json_object,
     read_registry,
     redact,
+    root_stack_name,
 )
 from images import IMAGES
 from mask import Masker
 
 DESTROYABLE_ENV = "dev"
 MODES = ("plan", "destroy")
+HALVES = ("first", "last")
+KEPT = "Kept: history stack (table, key and alias); no step deletes it"
 BACKEND = "ecs"
 LIVE_NAT_STATES = ["pending", "available", "deleting"]
 BUCKET_BATCH = 1000
@@ -296,10 +308,13 @@ def guardduty_blockers(ec2: Any, vpc_id: str) -> str:
     )
 
 
-def delete_foundation_if_app_gone(cfn: Any, *, app_name: str, foundation_name: str, sleep: Sleep, emit: Emit) -> None:
-    """Refuse to delete the foundation root while the app root exists (design A1)."""
-    if stack_status(cfn, app_name) is not None:
-        raise ScriptError("refusing to delete the foundation root: the app root still exists")
+def delete_foundation_if_app_gone(
+    cfn: Any, *, app_name: str, foundation_name: str, sleep: Sleep, emit: Emit, postgres_name: str | None = None
+) -> None:
+    """Refuse to delete the foundation root while a root that uses it exists (design A1)."""
+    for kind, name in (("app", app_name), ("postgres", postgres_name)):
+        if name and stack_status(cfn, name) is not None:
+            raise ScriptError(f"refusing to delete the foundation root: the {kind} root still exists")
     delete_root(cfn, foundation_name, "foundation", sleep, emit)
 
 
@@ -327,18 +342,22 @@ def force_delete_pending_secrets(secrets: Any, names: Sequence[str], emit: Emit)
 # --------------------------------------------------------------------------------------------------
 
 
+def _pending_secret_names(registry: Mapping[str, Any], env: str) -> list[str]:
+    return list(((registry.get("mustNotExist") or {}).get(env) or {}).get("secrets", []))
+
+
 def _plan(
     env: str,
     registry: Mapping[str, Any],
-    names: tuple[str, str],
+    names: tuple[str, str, str],
     found: Foundation | None,
     factory: ClientFactory,
     region: str,
     emit: Emit,
 ) -> list[str]:
-    lines = [f"Destroy plan for {env}: nothing is changed in this mode"]
+    lines = [f"Destroy plan for {env}: nothing is changed in this mode", KEPT]
     cfn = factory("cloudformation", region)
-    for kind, name in zip(("app", "foundation"), names, strict=True):
+    for kind, name in zip(("app", "postgres", "foundation"), names, strict=True):
         lines.append(f"{kind} root: {'exists, would be deleted' if stack_status(cfn, name) else 'does not exist'}")
     if found and found.vpc_id:
         ec2 = factory("ec2", region)
@@ -347,7 +366,7 @@ def _plan(
         lines.append(blockers or "no GuardDuty-managed endpoint or security group in the VPC")
     if found and found.bucket:
         lines.append("the ingestion bucket would be emptied, every version")
-    secrets = ((registry.get("mustNotExist") or {}).get(env) or {}).get("secrets", [])
+    secrets = _pending_secret_names(registry, env)
     lines.append(f"{len(secrets)} dev secret name(s) would be force-deleted if pending deletion")
     for line in lines:
         emit(line)
@@ -390,6 +409,58 @@ def check_store_unused(env: str, region: str, factory: ClientFactory, emit: Emit
     emit(f"nothing uses PostgreSQL: {len(set(definitions))} task definition(s) in use, all on the history table")
 
 
+def _deregister_task_definitions(ecs: Any, names: Sequence[str], env: str, region: str, emit: Emit) -> None:
+    """Deregister every ACTIVE revision of the task definition families of the named images."""
+    with _aws("deregister the task definitions"):
+        for name in names:
+            family = f"ecst-{region.replace('-', '')}-oecalc-ecs-{name}-{env}"
+            # The list shrinks as revisions are deregistered, so it is read again until it is empty.
+            for _ in range(MAX_EMPTY_PASSES):
+                arns = ecs.list_task_definitions(familyPrefix=family, status="ACTIVE")["taskDefinitionArns"]
+                if not arns:
+                    break
+                for arn in arns:
+                    ecs.deregister_task_definition(taskDefinition=arn)
+                emit(f"{name}: {len(arns)} task definition revision(s) deregistered")
+            else:
+                raise ScriptError(f"{name}: task definitions still ACTIVE after the maximum number of passes")
+
+
+def check_deployed_store(cfn: Any, app_name: str) -> None:
+    """Refuse unless the deployed app root was last deployed with the dynamodb data store."""
+    if stack_status(cfn, app_name) is None:
+        raise ScriptError("refusing: the app root does not exist, so the dynamodb data store is not deployed")
+    with _aws("read the app root parameters"):
+        parameters = cfn.describe_stacks(StackName=app_name)["Stacks"][0].get("Parameters", [])
+    if {"ParameterKey": "DataStore", "ParameterValue": "dynamodb"} not in parameters:
+        raise ScriptError("refusing: the deployed data store is not dynamodb; deploy dynamodb first")
+
+
+def _destroy_unused_store(
+    env: str, *, mode: str, region: str, factory: ClientFactory, emit: Emit, sleep: Sleep, registry: Mapping[str, Any]
+) -> DestroyResult:
+    """CloudFormation path: delete only the postgres root of a running environment that no longer uses it."""
+    entry = environment_entry(registry, env)
+    app_name, postgres_name = (root_stack_name(entry, root) for root in ("app", "postgres"))
+    cfn = factory("cloudformation", region)
+    check_deployed_store(cfn, app_name)
+    check_store_unused(env, region, factory, emit)
+    if mode == "plan":
+        state = "exists, would be deleted" if stack_status(cfn, postgres_name) else "does not exist"
+        lines = [
+            f"Plan for the unused store of {env}: nothing is changed in this mode",
+            f"postgres root: {state}; the other roots are kept",
+            "migration task definitions would be deregistered and pending dev secrets force-deleted",
+        ]
+        for line in lines:
+            emit(line)
+        return DestroyResult(lines)
+    delete_root(cfn, postgres_name, "postgres", sleep, emit)
+    _deregister_task_definitions(factory("ecs", region), ("migrate",), env, region, emit)
+    force_delete_pending_secrets(factory("secretsmanager", region), _pending_secret_names(registry, env), emit)
+    return DestroyResult(["PostgreSQL of dev removed; the environment keeps running"], executed=True)
+
+
 def terraform_steps(
     env: str, folder: Path, *, mode: str, after_units: bool, region: str, factory: ClientFactory, emit: Emit,
     sleep: Sleep, masker: Masker, aws_root: Path = AWS_ROOT, unused_store: bool = False,
@@ -400,24 +471,11 @@ def terraform_steps(
     registry = read_registry(aws_root)
     if after_units and mode == "destroy":
         # `skip_destroy` keeps the task definition revisions ACTIVE: those of the seven families are deregistered.
-        ecs = factory("ecs", region)
-        with _aws("deregister the task definitions"):
-            for image in [image for image in IMAGES if not unused_store or image.name == "migrate"]:
-                family = f"ecst-{region.replace('-', '')}-oecalc-ecs-{image.name}-{env}"
-                # The list shrinks as revisions are deregistered, so it is read again until it is empty.
-                for _ in range(MAX_EMPTY_PASSES):
-                    arns = ecs.list_task_definitions(familyPrefix=family, status="ACTIVE")["taskDefinitionArns"]
-                    if not arns:
-                        break
-                    for arn in arns:
-                        ecs.deregister_task_definition(taskDefinition=arn)
-                    emit(f"{image.name}: {len(arns)} task definition revision(s) deregistered")
-                else:
-                    raise ScriptError(f"{image.name}: task definitions still ACTIVE after the maximum number of passes")
+        families = ["migrate"] if unused_store else [image.name for image in IMAGES]
+        _deregister_task_definitions(factory("ecs", region), families, env, region, emit)
         if unused_store:  # the environment keeps running: nothing else is removed
             return
-        names = ((registry.get("mustNotExist") or {}).get(env) or {}).get("secrets", [])
-        force_delete_pending_secrets(factory("secretsmanager", region), names, emit)
+        force_delete_pending_secrets(factory("secretsmanager", region), _pending_secret_names(registry, env), emit)
         return
     if unused_store:
         check_store_unused(env, region, factory, emit)
@@ -463,37 +521,59 @@ def destroy(
     sleep: Sleep,
     masker: Masker,
     aws_root: Path = AWS_ROOT,
+    unused_store: bool = False,
+    half: str | None = None,
 ) -> DestroyResult:
-    """Plan or run the destroy of the dev environment."""
+    """Plan or run the destroy of the dev environment, or of its unused PostgreSQL root only."""
     if env != DESTROYABLE_ENV:
         raise ScriptError(f"refusing: only {DESTROYABLE_ENV} can be destroyed")
     if mode not in MODES:
         raise ScriptError(f"unknown mode '{mode}' (expected one of {', '.join(MODES)})")
     registry = read_registry(aws_root)
+    if unused_store:
+        return _destroy_unused_store(
+            env, mode=mode, region=region, factory=factory, emit=emit, sleep=sleep, registry=registry
+        )
     entry = environment_entry(registry, env)
-    app_name, foundation_name = (str(entry["rootStacks"][kind]) for kind in ("app", "foundation"))
+    names = app_name, postgres_name, foundation_name = (
+        root_stack_name(entry, "app"),
+        root_stack_name(entry, "postgres"),
+        root_stack_name(entry, "foundation"),
+    )
     repository = str(registry["repository"])
-    emit(check_backend_weight(env, factory, region, masker, aws_root, registry))
+    if half != "last":
+        emit(check_backend_weight(env, factory, region, masker, aws_root, registry))
     cfn = factory("cloudformation", region)
     found = read_foundation(cfn, _Root(env, "foundation", foundation_name, region), masker)
     if mode == "plan":
-        return DestroyResult(_plan(env, registry, (app_name, foundation_name), found, factory, region, emit))
+        return DestroyResult(_plan(env, registry, names, found, factory, region, emit))
+    emit(KEPT)
     ec2 = factory("ec2", region)
-    if found and found.scheduler and found.vpc_id:
-        nat_off(factory("lambda", region), ec2, found, repository, env, sleep, emit)
-    else:
-        emit("NAT step skipped: the foundation root has no VPC or scheduler output")
-    if found and found.bucket:
-        empty_bucket(factory("s3", region), found.bucket, emit)
-    delete_root(cfn, app_name, "app", sleep, emit)
+    if half != "last":
+        if found and found.scheduler and found.vpc_id:
+            nat_off(factory("lambda", region), ec2, found, repository, env, sleep, emit)
+        else:
+            emit("NAT step skipped: the foundation root has no VPC or scheduler output")
+        if found and found.bucket:
+            empty_bucket(factory("s3", region), found.bucket, emit)
+        delete_root(cfn, app_name, "app", sleep, emit)
+        delete_root(cfn, postgres_name, "postgres", sleep, emit)
+    if half == "first":
+        return DestroyResult([KEPT, "App and postgres roots of dev deleted; the foundation is next"], executed=True)
     if found and found.vpc_id:
         blockers = guardduty_blockers(ec2, found.vpc_id)
         if blockers:
             raise ScriptError(blockers)
-    delete_foundation_if_app_gone(cfn, app_name=app_name, foundation_name=foundation_name, sleep=sleep, emit=emit)
-    names = ((registry.get("mustNotExist") or {}).get(env) or {}).get("secrets", [])
-    force_delete_pending_secrets(factory("secretsmanager", region), names, emit)
-    return DestroyResult(["Destroy of dev finished; run the leftover check next"], executed=True)
+    delete_foundation_if_app_gone(
+        cfn,
+        app_name=app_name,
+        postgres_name=postgres_name,
+        foundation_name=foundation_name,
+        sleep=sleep,
+        emit=emit,
+    )
+    force_delete_pending_secrets(factory("secretsmanager", region), _pending_secret_names(registry, env), emit)
+    return DestroyResult([KEPT, "Destroy of dev finished; run the leftover check next"], executed=True)
 
 
 def main(
@@ -512,7 +592,8 @@ def main(
     parser.add_argument("--profile")
     parser.add_argument("--tf-outputs", type=Path, help="Terraform path: folder with the unit outputs")
     parser.add_argument("--after-units", action="store_true", help="Terraform path: the steps after the unit destroys")
-    parser.add_argument("--unused-store", action="store_true", help="Terraform path: remove only PostgreSQL")
+    parser.add_argument("--unused-store", action="store_true", help="remove only the unused PostgreSQL parts")
+    parser.add_argument("--half", choices=HALVES, help="CloudFormation path: before or from the foundation")
     args = parser.parse_args(argv)
     variables = os.environ if environ is None else environ
     masker = Masker(emit)
@@ -521,8 +602,8 @@ def main(
         region = variables.get("AWS_REGION", "").strip()
         if entry and region != entry["region"]:
             raise ScriptError("region mismatch: AWS_REGION differs from the registry region")
-        # Not for --after-units: by then the units are gone and only leftovers are removed.
-        if args.mode == "destroy" and not args.after_units:
+        # Not for --after-units or the last half: they finish a destroy that already started.
+        if args.mode == "destroy" and not args.after_units and args.half != "last":
             check_morning_window((clock or _now)())
         if args.tf_outputs:
             terraform_steps(
@@ -531,8 +612,6 @@ def main(
                 aws_root=aws_root, unused_store=args.unused_store,
             )  # fmt: skip
             return 0
-        if args.unused_store:
-            raise ScriptError("--unused-store exists for the Terraform path only")
         result = destroy(
             args.env,
             mode=args.mode,
@@ -542,6 +621,8 @@ def main(
             sleep=sleep,
             masker=masker,
             aws_root=aws_root,
+            unused_store=args.unused_store,
+            half=args.half,
         )
         append_lines(variables.get("GITHUB_STEP_SUMMARY"), [redact(masker.scrub(line)) for line in result.summary])
     except ScriptError as exc:

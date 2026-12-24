@@ -212,6 +212,12 @@ def _uploaded_digest(s3: Any, logical_id: str, url: str, artifacts_bucket: str |
     return _digest(data)
 
 
+def excluded_nested(registry: Mapping[str, Any], root: str, env: str) -> frozenset[str]:
+    """Logical ids of the nested stacks that the registry keeps out of this environment (`environments`)."""
+    nested = ((registry.get("roots") or {}).get(root) or {}).get("nestedStacks", [])
+    return frozenset(str(item["logicalId"]) for item in nested if env not in item.get("environments", (env,)))
+
+
 def verify_nested_integrity(
     cfn: Any,
     s3: Any,
@@ -221,13 +227,15 @@ def verify_nested_integrity(
     packaged_template: Path,
     change_set_type: str,
     bucket: str | None = None,
+    absent: frozenset[str] = frozenset(),
 ) -> None:
     """Refuse a root change set whose nested templates differ from what `sam package` uploaded.
 
     For each nested stack of the packaged root, the object behind its TemplateURL is read from the
     artifacts bucket and hashed; CloudFormation's own copy (`GetTemplate`, stage `Original`, of the
     nested change set) must hash the same. A CREATE change set needs a nested change set for every
-    declared nested stack; an UPDATE needs at least one, and none may be undeclared. Any failure
+    declared nested stack except those in `absent` (not part of this environment); an UPDATE needs at least
+    one, and none may be undeclared. Any failure
     deletes the root change set. When `bucket` is given, a template stored anywhere else is refused
     before it is read. No bucket, key or URL is ever printed.
     The deploy role needs `s3:GetObject` on the artifacts prefix for this check.
@@ -246,7 +254,7 @@ def verify_nested_integrity(
         raise _refuse(cfn, stack_name, change_set_name, "no nested change set found for the nested stacks")
     if change_set_type == "CREATE":
         for logical_id in declared:
-            if logical_id not in found:
+            if logical_id not in found and logical_id not in absent:
                 raise _refuse(cfn, stack_name, change_set_name, f"{logical_id} has no nested change set")
     for logical_id, nested_id in found.items():
         try:

@@ -50,6 +50,11 @@ Parameters:
     Description: Origin of the web page, the only CORS origin the services answer with
     AllowedPattern: ^(\*|https://[A-Za-z0-9.-]+)$
 
+  ServiceDesiredCount:
+    Type: Number
+    Description: Tasks of each service
+    MinValue: 1
+
   ContainerPort:
     Type: Number
     Description: HTTPS port of the containers; it must match the security group rules of the foundation
@@ -80,6 +85,24 @@ Parameters:
     Type: String
     Description: ARN of the alerts topic
 
+  DataStore:
+    Type: String
+    Description: Data store of the services; postgres (database and cache) or dynamodb (history table, dev only)
+    AllowedValues: [postgres, dynamodb]
+    Default: postgres
+
+  HistoryTableName:
+    Type: String
+    Description: Name of the history table (dev, both data stores)
+
+  HistoryTableArn:
+    Type: String
+    Description: ARN of the history table; empty with the postgres data store
+
+  HistoryKmsKeyArn:
+    Type: String
+    Description: ARN of the key of the history table; empty with the postgres data store
+
   AppSecretArn:
     Type: String
     Description: ARN of the application secret
@@ -89,7 +112,9 @@ Parameters:
     Description: DNS name of the database instance
 
   DbPort:
-    Type: Number
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[0-9]+$
     Description: Port of the database instance
 
   DbName:
@@ -101,7 +126,9 @@ Parameters:
     Description: Primary endpoint address of the cache
 
   RedisPort:
-    Type: Number
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[0-9]+$
     Description: Primary endpoint port of the cache
 
   RepositoryUriAdd:
@@ -143,6 +170,9 @@ Parameters:
   TargetGroupArnHistory:
     Type: String
     Description: ARN of the history target group
+
+Conditions:
+  IsPostgres: !Equals [!Ref DataStore, postgres]
 
 Resources:
   # ---------------------------------------------------------
@@ -196,7 +226,7 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub "${LogGroupAdd.Arn}:*"
 
-  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  # Task role: the data store (application secret or history table) and the alerts topic. No master secret.
   TaskRoleAdd:
     Type: AWS::IAM::Role
     Properties:
@@ -220,17 +250,32 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadApplicationSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref AppSecretArn
-              - Sid: DecryptSecretWithEnvironmentKey
-                Effect: Allow
-                Action: kms:Decrypt
-                Resource: !Ref KmsKeyArn
-                Condition:
-                  StringEquals:
-                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - !If
+                - IsPostgres
+                - Sid: ReadApplicationSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AppSecretArn
+                - Sid: WriteHistoryTable
+                  Effect: Allow
+                  Action: dynamodb:PutItem
+                  Resource: !Ref HistoryTableArn
+              - !If
+                - IsPostgres
+                - Sid: DecryptSecretWithEnvironmentKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref KmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - Sid: DecryptWithTableKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref HistoryKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
               - Sid: PublishAlerts
                 Effect: Allow
                 Action: sns:Publish
@@ -280,26 +325,62 @@ Resources:
               Value: !Ref EnvironmentType
             - Name: SERVICE_NAME
               Value: add
-            - Name: APP_SECRET_ARN
-              Value: !Ref AppSecretArn
-            - Name: DB_HOST
-              Value: !Ref DbEndpointAddress
-            - Name: DB_PORT
-              Value: !Ref DbPort
-            - Name: DB_NAME
-              Value: !Ref DbName
+            - !If
+              - IsPostgres
+              - Name: APP_SECRET_ARN
+                Value: !Ref AppSecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_HOST
+                Value: !Ref DbEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_PORT
+                Value: !Ref DbPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_NAME
+                Value: !Ref DbName
+              - !Ref AWS::NoValue
             - Name: ALERT_TOPIC_ARN
               Value: !Ref AlertTopicArn
             - Name: CORS_ALLOWED_ORIGIN
               Value: !Ref WebOrigin
             - Name: TLS_DIRECTORY
               Value: /dev/shm
-            - Name: REDIS_HOST
-              Value: !Ref RedisEndpointAddress
-            - Name: REDIS_PORT
-              Value: !Ref RedisPort
-            - Name: REDIS_TLS
-              Value: "true"
+            - !If
+              - IsPostgres
+              - Name: REDIS_HOST
+                Value: !Ref RedisEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_PORT
+                Value: !Ref RedisPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_TLS
+                Value: "true"
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: DATA_STORE
+                Value: !Ref DataStore
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: HISTORY_TABLE_NAME
+                Value: !Ref HistoryTableName
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: AWS_ACCOUNT_ID_ENDPOINT_MODE
+                Value: disabled
           # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
           LogConfiguration:
             LogDriver: awslogs
@@ -316,7 +397,7 @@ Resources:
       ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-add-${EnvironmentType}"
       Cluster: !Ref ClusterArn
       TaskDefinition: !Ref TaskDefinitionAdd
-      DesiredCount: 1
+      DesiredCount: !Ref ServiceDesiredCount
       HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
       PropagateTags: SERVICE
       EnableECSManagedTags: true
@@ -391,7 +472,7 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub "${LogGroupSub.Arn}:*"
 
-  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  # Task role: the data store (application secret or history table) and the alerts topic. No master secret.
   TaskRoleSub:
     Type: AWS::IAM::Role
     Properties:
@@ -415,17 +496,32 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadApplicationSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref AppSecretArn
-              - Sid: DecryptSecretWithEnvironmentKey
-                Effect: Allow
-                Action: kms:Decrypt
-                Resource: !Ref KmsKeyArn
-                Condition:
-                  StringEquals:
-                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - !If
+                - IsPostgres
+                - Sid: ReadApplicationSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AppSecretArn
+                - Sid: WriteHistoryTable
+                  Effect: Allow
+                  Action: dynamodb:PutItem
+                  Resource: !Ref HistoryTableArn
+              - !If
+                - IsPostgres
+                - Sid: DecryptSecretWithEnvironmentKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref KmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - Sid: DecryptWithTableKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref HistoryKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
               - Sid: PublishAlerts
                 Effect: Allow
                 Action: sns:Publish
@@ -475,26 +571,62 @@ Resources:
               Value: !Ref EnvironmentType
             - Name: SERVICE_NAME
               Value: sub
-            - Name: APP_SECRET_ARN
-              Value: !Ref AppSecretArn
-            - Name: DB_HOST
-              Value: !Ref DbEndpointAddress
-            - Name: DB_PORT
-              Value: !Ref DbPort
-            - Name: DB_NAME
-              Value: !Ref DbName
+            - !If
+              - IsPostgres
+              - Name: APP_SECRET_ARN
+                Value: !Ref AppSecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_HOST
+                Value: !Ref DbEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_PORT
+                Value: !Ref DbPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_NAME
+                Value: !Ref DbName
+              - !Ref AWS::NoValue
             - Name: ALERT_TOPIC_ARN
               Value: !Ref AlertTopicArn
             - Name: CORS_ALLOWED_ORIGIN
               Value: !Ref WebOrigin
             - Name: TLS_DIRECTORY
               Value: /dev/shm
-            - Name: REDIS_HOST
-              Value: !Ref RedisEndpointAddress
-            - Name: REDIS_PORT
-              Value: !Ref RedisPort
-            - Name: REDIS_TLS
-              Value: "true"
+            - !If
+              - IsPostgres
+              - Name: REDIS_HOST
+                Value: !Ref RedisEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_PORT
+                Value: !Ref RedisPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_TLS
+                Value: "true"
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: DATA_STORE
+                Value: !Ref DataStore
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: HISTORY_TABLE_NAME
+                Value: !Ref HistoryTableName
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: AWS_ACCOUNT_ID_ENDPOINT_MODE
+                Value: disabled
           # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
           LogConfiguration:
             LogDriver: awslogs
@@ -511,7 +643,7 @@ Resources:
       ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-sub-${EnvironmentType}"
       Cluster: !Ref ClusterArn
       TaskDefinition: !Ref TaskDefinitionSub
-      DesiredCount: 1
+      DesiredCount: !Ref ServiceDesiredCount
       HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
       PropagateTags: SERVICE
       EnableECSManagedTags: true
@@ -586,7 +718,7 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub "${LogGroupMul.Arn}:*"
 
-  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  # Task role: the data store (application secret or history table) and the alerts topic. No master secret.
   TaskRoleMul:
     Type: AWS::IAM::Role
     Properties:
@@ -610,17 +742,32 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadApplicationSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref AppSecretArn
-              - Sid: DecryptSecretWithEnvironmentKey
-                Effect: Allow
-                Action: kms:Decrypt
-                Resource: !Ref KmsKeyArn
-                Condition:
-                  StringEquals:
-                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - !If
+                - IsPostgres
+                - Sid: ReadApplicationSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AppSecretArn
+                - Sid: WriteHistoryTable
+                  Effect: Allow
+                  Action: dynamodb:PutItem
+                  Resource: !Ref HistoryTableArn
+              - !If
+                - IsPostgres
+                - Sid: DecryptSecretWithEnvironmentKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref KmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - Sid: DecryptWithTableKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref HistoryKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
               - Sid: PublishAlerts
                 Effect: Allow
                 Action: sns:Publish
@@ -670,26 +817,62 @@ Resources:
               Value: !Ref EnvironmentType
             - Name: SERVICE_NAME
               Value: mul
-            - Name: APP_SECRET_ARN
-              Value: !Ref AppSecretArn
-            - Name: DB_HOST
-              Value: !Ref DbEndpointAddress
-            - Name: DB_PORT
-              Value: !Ref DbPort
-            - Name: DB_NAME
-              Value: !Ref DbName
+            - !If
+              - IsPostgres
+              - Name: APP_SECRET_ARN
+                Value: !Ref AppSecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_HOST
+                Value: !Ref DbEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_PORT
+                Value: !Ref DbPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_NAME
+                Value: !Ref DbName
+              - !Ref AWS::NoValue
             - Name: ALERT_TOPIC_ARN
               Value: !Ref AlertTopicArn
             - Name: CORS_ALLOWED_ORIGIN
               Value: !Ref WebOrigin
             - Name: TLS_DIRECTORY
               Value: /dev/shm
-            - Name: REDIS_HOST
-              Value: !Ref RedisEndpointAddress
-            - Name: REDIS_PORT
-              Value: !Ref RedisPort
-            - Name: REDIS_TLS
-              Value: "true"
+            - !If
+              - IsPostgres
+              - Name: REDIS_HOST
+                Value: !Ref RedisEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_PORT
+                Value: !Ref RedisPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_TLS
+                Value: "true"
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: DATA_STORE
+                Value: !Ref DataStore
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: HISTORY_TABLE_NAME
+                Value: !Ref HistoryTableName
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: AWS_ACCOUNT_ID_ENDPOINT_MODE
+                Value: disabled
           # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
           LogConfiguration:
             LogDriver: awslogs
@@ -706,7 +889,7 @@ Resources:
       ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-mul-${EnvironmentType}"
       Cluster: !Ref ClusterArn
       TaskDefinition: !Ref TaskDefinitionMul
-      DesiredCount: 1
+      DesiredCount: !Ref ServiceDesiredCount
       HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
       PropagateTags: SERVICE
       EnableECSManagedTags: true
@@ -781,7 +964,7 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub "${LogGroupDiv.Arn}:*"
 
-  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  # Task role: the data store (application secret or history table) and the alerts topic. No master secret.
   TaskRoleDiv:
     Type: AWS::IAM::Role
     Properties:
@@ -805,17 +988,32 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadApplicationSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref AppSecretArn
-              - Sid: DecryptSecretWithEnvironmentKey
-                Effect: Allow
-                Action: kms:Decrypt
-                Resource: !Ref KmsKeyArn
-                Condition:
-                  StringEquals:
-                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - !If
+                - IsPostgres
+                - Sid: ReadApplicationSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AppSecretArn
+                - Sid: WriteHistoryTable
+                  Effect: Allow
+                  Action: dynamodb:PutItem
+                  Resource: !Ref HistoryTableArn
+              - !If
+                - IsPostgres
+                - Sid: DecryptSecretWithEnvironmentKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref KmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - Sid: DecryptWithTableKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref HistoryKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
               - Sid: PublishAlerts
                 Effect: Allow
                 Action: sns:Publish
@@ -865,26 +1063,62 @@ Resources:
               Value: !Ref EnvironmentType
             - Name: SERVICE_NAME
               Value: div
-            - Name: APP_SECRET_ARN
-              Value: !Ref AppSecretArn
-            - Name: DB_HOST
-              Value: !Ref DbEndpointAddress
-            - Name: DB_PORT
-              Value: !Ref DbPort
-            - Name: DB_NAME
-              Value: !Ref DbName
+            - !If
+              - IsPostgres
+              - Name: APP_SECRET_ARN
+                Value: !Ref AppSecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_HOST
+                Value: !Ref DbEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_PORT
+                Value: !Ref DbPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_NAME
+                Value: !Ref DbName
+              - !Ref AWS::NoValue
             - Name: ALERT_TOPIC_ARN
               Value: !Ref AlertTopicArn
             - Name: CORS_ALLOWED_ORIGIN
               Value: !Ref WebOrigin
             - Name: TLS_DIRECTORY
               Value: /dev/shm
-            - Name: REDIS_HOST
-              Value: !Ref RedisEndpointAddress
-            - Name: REDIS_PORT
-              Value: !Ref RedisPort
-            - Name: REDIS_TLS
-              Value: "true"
+            - !If
+              - IsPostgres
+              - Name: REDIS_HOST
+                Value: !Ref RedisEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_PORT
+                Value: !Ref RedisPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_TLS
+                Value: "true"
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: DATA_STORE
+                Value: !Ref DataStore
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: HISTORY_TABLE_NAME
+                Value: !Ref HistoryTableName
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: AWS_ACCOUNT_ID_ENDPOINT_MODE
+                Value: disabled
           # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
           LogConfiguration:
             LogDriver: awslogs
@@ -901,7 +1135,7 @@ Resources:
       ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-div-${EnvironmentType}"
       Cluster: !Ref ClusterArn
       TaskDefinition: !Ref TaskDefinitionDiv
-      DesiredCount: 1
+      DesiredCount: !Ref ServiceDesiredCount
       HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
       PropagateTags: SERVICE
       EnableECSManagedTags: true
@@ -976,7 +1210,7 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub "${LogGroupHistory.Arn}:*"
 
-  # Task role: the application secret and the alerts topic, through the environment key. No master secret.
+  # Task role: the data store (application secret or history table) and the alerts topic. No master secret.
   TaskRoleHistory:
     Type: AWS::IAM::Role
     Properties:
@@ -1000,17 +1234,32 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadApplicationSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref AppSecretArn
-              - Sid: DecryptSecretWithEnvironmentKey
-                Effect: Allow
-                Action: kms:Decrypt
-                Resource: !Ref KmsKeyArn
-                Condition:
-                  StringEquals:
-                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - !If
+                - IsPostgres
+                - Sid: ReadApplicationSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AppSecretArn
+                - Sid: ReadHistoryTable
+                  Effect: Allow
+                  Action: dynamodb:Query
+                  Resource: !Ref HistoryTableArn
+              - !If
+                - IsPostgres
+                - Sid: DecryptSecretWithEnvironmentKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref KmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - Sid: DecryptWithTableKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref HistoryKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
               - Sid: PublishAlerts
                 Effect: Allow
                 Action: sns:Publish
@@ -1060,26 +1309,62 @@ Resources:
               Value: !Ref EnvironmentType
             - Name: SERVICE_NAME
               Value: history
-            - Name: APP_SECRET_ARN
-              Value: !Ref AppSecretArn
-            - Name: DB_HOST
-              Value: !Ref DbEndpointAddress
-            - Name: DB_PORT
-              Value: !Ref DbPort
-            - Name: DB_NAME
-              Value: !Ref DbName
+            - !If
+              - IsPostgres
+              - Name: APP_SECRET_ARN
+                Value: !Ref AppSecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_HOST
+                Value: !Ref DbEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_PORT
+                Value: !Ref DbPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_NAME
+                Value: !Ref DbName
+              - !Ref AWS::NoValue
             - Name: ALERT_TOPIC_ARN
               Value: !Ref AlertTopicArn
             - Name: CORS_ALLOWED_ORIGIN
               Value: !Ref WebOrigin
             - Name: TLS_DIRECTORY
               Value: /dev/shm
-            - Name: REDIS_HOST
-              Value: !Ref RedisEndpointAddress
-            - Name: REDIS_PORT
-              Value: !Ref RedisPort
-            - Name: REDIS_TLS
-              Value: "true"
+            - !If
+              - IsPostgres
+              - Name: REDIS_HOST
+                Value: !Ref RedisEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_PORT
+                Value: !Ref RedisPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: REDIS_TLS
+                Value: "true"
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: DATA_STORE
+                Value: !Ref DataStore
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: HISTORY_TABLE_NAME
+                Value: !Ref HistoryTableName
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: AWS_ACCOUNT_ID_ENDPOINT_MODE
+                Value: disabled
           # Non-blocking: stdout never stalls the application while the log endpoint is unreachable (NAT off).
           LogConfiguration:
             LogDriver: awslogs
@@ -1096,7 +1381,7 @@ Resources:
       ServiceName: !Sub "ecss-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
       Cluster: !Ref ClusterArn
       TaskDefinition: !Ref TaskDefinitionHistory
-      DesiredCount: 1
+      DesiredCount: !Ref ServiceDesiredCount
       HealthCheckGracePeriodSeconds: !Ref HealthCheckGracePeriodSeconds
       PropagateTags: SERVICE
       EnableECSManagedTags: true

@@ -52,7 +52,7 @@ TEMPLATES = CFN / "templates"
 CORE = REPO / "aws" / "src" / "backend" / "calculator_core" / "src" / "calculator_core"
 CORE_REL = "aws/src/backend/calculator_core/src/calculator_core"
 PAGE = REPO / "docs" / "http-status-codes-flow-animation.html"
-AS_OF = "2026-12-23"
+AS_OF = "2026-12-24"
 SOURCES = (
     "aws/src/backend/calculator_core (adapters/inbound, application, domain, adapters/outbound, config), "
     "aws/cloudformation/templates (edge, services, alarms, cache, database, rotation, security, root-app, stacks.json), "
@@ -641,16 +641,25 @@ def service_facts(names: dict[str, str], port: int) -> dict[str, Any]:
     res = svc["Resources"]
     f: dict[str, Any] = {}
     services = [res[f"Service{s.capitalize()}"]["Properties"] for s in SERVICES]
-    for key in ("DesiredCount",):
-        if len({p[key] for p in services}) != 1:
-            raise BuildError(f"services.yaml: {key} differs between services")
-    f["desired"] = services[0]["DesiredCount"]
+    desired = services[0]["DesiredCount"]
+    if any(p["DesiredCount"] != desired for p in services):
+        raise BuildError("services.yaml: DesiredCount differs between services")
     f["min_healthy"] = services[0]["DeploymentConfiguration"]["MinimumHealthyPercent"]
     if not services[0]["DeploymentConfiguration"]["DeploymentCircuitBreaker"]["Enable"]:
         raise BuildError("services.yaml: the circuit breaker is off; the page says it rolls back")
     f["grace"] = int(svc["Parameters"]["HealthCheckGracePeriodSeconds"]["Default"])
     root = template("root-app.yaml")
     passed = root["Resources"]["ServicesStack"]["Properties"].get("Parameters", {})
+    if desired != {"Ref": "ServiceDesiredCount"} or passed.get("ServiceDesiredCount") != desired:
+        raise BuildError(
+            "services.yaml: DesiredCount is no longer the ServiceDesiredCount parameter"
+        )
+    counts = {p["ServiceDesiredCount"] for p in read_parameters().values()}
+    if len(counts) != 1:
+        raise BuildError(
+            "ServiceDesiredCount differs between dev and prod; the page assumes one value"
+        )
+    f["desired"] = int(counts.pop())
     if "HealthCheckGracePeriodSeconds" in passed:
         raise BuildError(
             "root-app.yaml passes HealthCheckGracePeriodSeconds: teach build.py to resolve it"
@@ -668,7 +677,7 @@ def service_facts(names: dict[str, str], port: int) -> dict[str, Any]:
         env = res[f"TaskDefinition{s.capitalize()}"]["Properties"]["ContainerDefinitions"][0][
             "Environment"
         ]
-        origin = next((e["Value"] for e in env if e["Name"] == "CORS_ALLOWED_ORIGIN"), None)
+        origin = next((e["Value"] for e in env if e.get("Name") == "CORS_ALLOWED_ORIGIN"), None)
         if origin != {"Ref": "WebOrigin"}:
             raise BuildError(
                 f"services.yaml: CORS_ALLOWED_ORIGIN of {s} is not the WebOrigin parameter"
@@ -859,6 +868,7 @@ def facts() -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[str, Any]]:
             else ("no web ACL published for prod yet" if not waf_prod else "web ACL associated"),
             "<app-root>": registry["environments"][env]["rootStacks"]["app"],
             "<foundation-root>": registry["environments"][env]["rootStacks"]["foundation"],
+            "<postgres-root>": registry["environments"][env]["rootStacks"]["postgres"],
         }
     return f, envs, registry
 

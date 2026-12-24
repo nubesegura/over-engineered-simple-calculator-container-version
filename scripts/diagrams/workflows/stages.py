@@ -209,7 +209,7 @@ stages = {
         "cloudformation",
         "AWS CloudFormation",
         "ubuntu-latest, 20 min; " + GATE,
-        "Checks the two root templates and every nested template, offline. No AWS access.",
+        "Checks every root template and every nested template, offline. No AWS access.",
         [
             task("Check out, set up Python", "Gets the code and Python 3.14.", PY),
             task(
@@ -304,7 +304,7 @@ stages = {
         [
             task(
                 "Reject other IaC selector",
-                "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev; DATA_STORE unset or postgres, or dynamodb for dev with terraform. Otherwise the job fails before the checkout.",
+                "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev; DATA_STORE unset or postgres, or dynamodb for dev with either tool. Otherwise the job fails before the checkout.",
                 "Reject an unsupported IaC selector",
             ),
             task("Check out", "Gets the code of the run.", "Checkout Repository"),
@@ -330,7 +330,7 @@ stages = {
             ),
             task(
                 "Build templates (sam build)",
-                "aws/scripts/cfn_build.py: checks the stack registry against the files, then sam build of the foundation and the app root.",
+                "aws/scripts/cfn_build.py: checks the stack registry against the files, then sam build of every root stack.",
                 "Build functions and templates",
             ),
             task(
@@ -374,7 +374,7 @@ stages = {
             ),
             task(
                 "Read-only front checks",
-                "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes (100 with terraform) before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
+                "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, the history table belongs to the tool that deploys, dev: not within 100 minutes before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
                 FC,
             ),
         ],
@@ -387,8 +387,8 @@ stages = {
         "aws/scripts/cfn_deploy.py deploy, then the smoke test and, in dev, the rehearsal of the prod nested stack policies. Nothing prints an identifier.",
         [
             task(
-                "Foundation change set",
-                "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time (the database, rotation and cache units only with DATA_STORE=postgres); a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
+                "Roots before the images",
+                "History (dev) and foundation roots: package, one change set each with its nested stacks, checks of the nested templates and the change set guard, then execution; an empty change set is skipped. With postgres, the postgres root follows the image push. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time (the database, rotation and cache units only with DATA_STORE=postgres); a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
                 [DEPLOY, "Terraform: units of the data store", "Terraform foundation units"],
             ),
             task(
@@ -413,18 +413,24 @@ stages = {
             ),
             task(
                 "Run the migration",
-                "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy. With terraform only with postgres, followed by the rotation schedule of the application secret.",
+                "Only with postgres: runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy. With terraform, followed by the rotation schedule of the application secret.",
                 [DEPLOY, "Terraform: rotation schedule after the migration"],
             ),
             task(
-                "App change set",
-                "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services, ingestion and alarms, with the same plan check, then a proof: the services are stable on the new task definitions and one uploaded row is ingested by the new revision.",
-                [DEPLOY, "Terraform app units", "Terraform: proof of the deployment"],
+                "App change set and proof",
+                "With renewed credentials: app root change set with the masked outputs of the other roots as typed parameters, guard, execute, then in dev the wake-up of services stopped at night. With terraform: the units edge, services, ingestion and alarms, with the same plan check. In dev, both tools then prove the deployment: the services are stable on the new task definitions and one uploaded row is ingested by the new revision.",
+                [
+                    DEPLOY,
+                    "CloudFormation: renew the credentials",
+                    "CloudFormation: app",
+                    "Terraform app units",
+                    "Proof of the deployment",
+                ],
             ),
             task(
                 "prod: protect the stacks",
-                "Termination protection and the stack policies of both roots and of the listed nested stacks, each read back.",
-                DEPLOY,
+                "Termination protection and the stack policies of every root and of the listed nested stacks, each read back.",
+                [DEPLOY, "CloudFormation: app"],
             ),
             task(
                 "Smoke test",
@@ -456,7 +462,7 @@ stages = {
             task("Check out", "Gets the code.", "Checkout Repository"),
             task(
                 "Validate the request",
-                "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm. Scope unused-store needs DATA_STORE=dynamodb and, to destroy, auth_check_passed.",
+                "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm. Scope unused-store needs DATA_STORE=dynamodb (either tool) and, to destroy, auth_check_passed.",
                 "Validate the request",
             ),
             task(
@@ -502,15 +508,19 @@ stages = {
                 "mode is destroy",
             ),
             task(
-                "Delete the app root",
-                "Deletes the app root stack and waits.",
+                "Delete app and postgres roots",
+                "Deletes the app root stack, then the postgres root if it exists, and waits. Scope unused-store (dynamodb) removes only the postgres root, after checking that nothing uses it, and deregisters the migration task definitions.",
                 "Plan or destroy",
                 "mode is destroy",
             ),
             task(
                 "Delete the foundation root",
-                "Refused while the app root exists; GuardDuty endpoints or groups that block the VPC are reported; then the foundation root is deleted (repositories empty on delete in dev).",
-                "Plan or destroy",
+                "With renewed credentials; refused while the app or the postgres root exists; GuardDuty endpoints or groups that block the VPC are reported; then the foundation root is deleted (repositories empty on delete in dev). The history root is kept.",
+                [
+                    "Plan or destroy",
+                    "CloudFormation: renew the credentials for the foundation",
+                    "CloudFormation: destroy the foundation",
+                ],
                 "mode is destroy",
             ),
             task(

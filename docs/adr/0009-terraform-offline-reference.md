@@ -1,6 +1,6 @@
 # ADR 0009: Terraform and Terragrunt deploy dev; started as an offline reference
 
-Status: Accepted (2026-12-17), amended 2026-12-22. Supersedes the Terraform part of [ADR 0007](0007-cloudformation-deploy-terraform-reference.md).
+Status: Accepted (2026-12-17), amended 2026-12-22 and, on unit count, rotation and destroy, by [ADR 0011](0011-data-store-switch-and-night-stop.md). Supersedes the Terraform part of [ADR 0007](0007-cloudformation-deploy-terraform-reference.md).
 
 ## Context
 

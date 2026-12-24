@@ -20,12 +20,10 @@ FOUNDATION_CHILDREN = (
     "scheduler",
     "registry",
     "storage",
-    "database",
-    "rotation",
     "cluster",
-    "cache",
 )
-APP_CHILDREN = ("edge", "services", "ingestion", "alarms")
+POSTGRES_CHILDREN = ("database", "rotation", "migration", "cache")
+APP_CHILDREN = ("edge", "services", "ingestion", "alarms", "night-stop")
 
 # Tags whose long form has no "Fn::" prefix.
 _PLAIN_TAGS = frozenset({"Ref", "Condition"})
@@ -105,6 +103,21 @@ def foundation_root(templates_dir: Path) -> dict[str, Any]:
 
 
 @pytest.fixture(scope="session")
+def history_root(templates_dir: Path) -> dict[str, Any]:
+    return load_cfn(templates_dir / "root-history.yaml")
+
+
+@pytest.fixture(scope="session")
+def postgres_root(templates_dir: Path) -> dict[str, Any]:
+    return load_cfn(templates_dir / "root-postgres.yaml")
+
+
+@pytest.fixture(scope="session")
+def postgres_nested(templates_dir: Path) -> dict[str, dict[str, Any]]:
+    return {name: load_cfn(templates_dir / "nested" / f"{name}.yaml") for name in POSTGRES_CHILDREN}
+
+
+@pytest.fixture(scope="session")
 def app_root(templates_dir: Path) -> dict[str, Any]:
     return load_cfn(templates_dir / "root-app.yaml")
 
@@ -123,11 +136,16 @@ def app_nested(templates_dir: Path) -> dict[str, dict[str, Any]]:
 def all_templates(
     foundation_root: dict[str, Any],
     app_root: dict[str, Any],
+    history_root: dict[str, Any],
+    postgres_root: dict[str, Any],
+    postgres_nested: dict[str, dict[str, Any]],
     foundation_nested: dict[str, dict[str, Any]],
     app_nested: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Every template of the tree by name (root-foundation, root-app and the nested ones)."""
-    return {"root-foundation": foundation_root, "root-app": app_root, **foundation_nested, **app_nested}
+    """Every template of the tree by name (the roots and the nested ones)."""
+    roots = {"root-foundation": foundation_root, "root-app": app_root, "root-history": history_root}
+    roots["root-postgres"] = postgres_root
+    return {**roots, **foundation_nested, **postgres_nested, **app_nested}
 
 
 @pytest.fixture(scope="session")

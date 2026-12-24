@@ -521,7 +521,7 @@ const DATA = {
    "job": "cloudformation",
    "name": "AWS CloudFormation",
    "meta": "ubuntu-latest, 20 min; runs unless the repository variable RUN_CI_ON_GITHUB is 'false' (a manual deploy ignores the switch)",
-   "summary": "Checks the two root templates and every nested template, offline. No AWS access.",
+   "summary": "Checks every root template and every nested template, offline. No AWS access.",
    "tasks": [
     {
      "t": "Check out, set up Python",
@@ -715,7 +715,7 @@ const DATA = {
    "tasks": [
     {
      "t": "Reject other IaC selector",
-     "do": "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev; DATA_STORE unset or postgres, or dynamodb for dev with terraform. Otherwise the job fails before the checkout.",
+     "do": "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev; DATA_STORE unset or postgres, or dynamodb for dev with either tool. Otherwise the job fails before the checkout.",
      "steps": [
       "Reject an unsupported IaC selector"
      ],
@@ -730,7 +730,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      78
+      77
      ]
     },
     {
@@ -740,7 +740,7 @@ const DATA = {
       "Validate the branch and the mode"
      ],
      "lines": [
-      81
+      80
      ]
     },
     {
@@ -751,8 +751,8 @@ const DATA = {
       "Install script dependencies"
      ],
      "lines": [
-      114,
-      120
+      113,
+      119
      ]
     },
     {
@@ -762,7 +762,7 @@ const DATA = {
       "Setup SAM CLI"
      ],
      "lines": [
-      128
+      127
      ]
     },
     {
@@ -773,18 +773,18 @@ const DATA = {
       "Set up Docker Buildx"
      ],
      "lines": [
-      137,
-      142
+      136,
+      141
      ]
     },
     {
      "t": "Build templates (sam build)",
-     "do": "aws/scripts/cfn_build.py: checks the stack registry against the files, then sam build of the foundation and the app root.",
+     "do": "aws/scripts/cfn_build.py: checks the stack registry against the files, then sam build of every root stack.",
      "steps": [
       "Build functions and templates"
      ],
      "lines": [
-      145
+      144
      ]
     },
     {
@@ -794,7 +794,7 @@ const DATA = {
       "Build images"
      ],
      "lines": [
-      151
+      150
      ]
     },
     {
@@ -805,8 +805,8 @@ const DATA = {
       "Package the helper functions"
      ],
      "lines": [
-      157,
-      166
+      156,
+      165
      ]
     }
    ]
@@ -825,7 +825,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      183
+      182
      ]
     },
     {
@@ -835,7 +835,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      183
+      182
      ]
     },
     {
@@ -845,7 +845,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      183
+      182
      ]
     },
     {
@@ -855,17 +855,17 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      183
+      182
      ]
     },
     {
      "t": "Read-only front checks",
-     "do": "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes (100 with terraform) before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
+     "do": "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, the history table belongs to the tool that deploys, dev: not within 100 minutes before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
      "steps": [
       "Front checks"
      ],
      "lines": [
-      183
+      182
      ]
     }
    ]
@@ -878,17 +878,17 @@ const DATA = {
    "summary": "aws/scripts/cfn_deploy.py deploy, then the smoke test and, in dev, the rehearsal of the prod nested stack policies. Nothing prints an identifier.",
    "tasks": [
     {
-     "t": "Foundation change set",
-     "do": "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time (the database, rotation and cache units only with DATA_STORE=postgres); a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
+     "t": "Roots before the images",
+     "do": "History (dev) and foundation roots: package, one change set each with its nested stacks, checks of the nested templates and the change set guard, then execution; an empty change set is skipped. With postgres, the postgres root follows the image push. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time (the database, rotation and cache units only with DATA_STORE=postgres); a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
      "steps": [
       "Deploy",
       "Terraform: units of the data store",
       "Terraform foundation units"
      ],
      "lines": [
-      202,
-      220,
-      235
+      203,
+      245,
+      260
      ]
     },
     {
@@ -898,7 +898,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      202
+      203
      ]
     },
     {
@@ -911,10 +911,10 @@ const DATA = {
       "NAT on, image push and migration"
      ],
      "lines": [
-      202,
-      248,
-      259,
-      270
+      203,
+      273,
+      284,
+      295
      ]
     },
     {
@@ -924,43 +924,49 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      202
+      203
      ]
     },
     {
      "t": "Run the migration",
-     "do": "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy. With terraform only with postgres, followed by the rotation schedule of the application secret.",
+     "do": "Only with postgres: runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy. With terraform, followed by the rotation schedule of the application secret.",
      "steps": [
       "Deploy",
       "Terraform: rotation schedule after the migration"
      ],
      "lines": [
-      202,
-      277
+      203,
+      302
      ]
     },
     {
-     "t": "App change set",
-     "do": "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services, ingestion and alarms, with the same plan check, then a proof: the services are stable on the new task definitions and one uploaded row is ingested by the new revision.",
+     "t": "App change set and proof",
+     "do": "With renewed credentials: app root change set with the masked outputs of the other roots as typed parameters, guard, execute, then in dev the wake-up of services stopped at night. With terraform: the units edge, services, ingestion and alarms, with the same plan check. In dev, both tools then prove the deployment: the services are stable on the new task definitions and one uploaded row is ingested by the new revision.",
      "steps": [
       "Deploy",
+      "CloudFormation: renew the credentials",
+      "CloudFormation: app",
       "Terraform app units",
-      "Terraform: proof of the deployment"
+      "Proof of the deployment"
      ],
      "lines": [
-      202,
-      289,
-      304
+      203,
+      220,
+      232,
+      314,
+      330
      ]
     },
     {
      "t": "prod: protect the stacks",
-     "do": "Termination protection and the stack policies of both roots and of the listed nested stacks, each read back.",
+     "do": "Termination protection and the stack policies of every root and of the listed nested stacks, each read back.",
      "steps": [
-      "Deploy"
+      "Deploy",
+      "CloudFormation: app"
      ],
      "lines": [
-      202
+      203,
+      232
      ]
     },
     {
@@ -971,7 +977,7 @@ const DATA = {
      ],
      "if": "mode is deploy",
      "lines": [
-      356
+      382
      ]
     },
     {
@@ -982,7 +988,7 @@ const DATA = {
      ],
      "if": "environment is dev and mode is deploy",
      "lines": [
-      368
+      394
      ]
     }
    ]
@@ -1001,7 +1007,7 @@ const DATA = {
       "Reject an unsupported IaC selector"
      ],
      "lines": [
-      68
+      69
      ]
     },
     {
@@ -1016,7 +1022,7 @@ const DATA = {
     },
     {
      "t": "Validate the request",
-     "do": "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm. Scope unused-store needs DATA_STORE=dynamodb and, to destroy, auth_check_passed.",
+     "do": "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm. Scope unused-store needs DATA_STORE=dynamodb (either tool) and, to destroy, auth_check_passed.",
      "steps": [
       "Validate the request"
      ],
@@ -1101,8 +1107,8 @@ const DATA = {
      ]
     },
     {
-     "t": "Delete the app root",
-     "do": "Deletes the app root stack and waits.",
+     "t": "Delete app and postgres roots",
+     "do": "Deletes the app root stack, then the postgres root if it exists, and waits. Scope unused-store (dynamodb) removes only the postgres root, after checking that nothing uses it, and deregisters the migration task definitions.",
      "steps": [
       "Plan or destroy"
      ],
@@ -1113,13 +1119,17 @@ const DATA = {
     },
     {
      "t": "Delete the foundation root",
-     "do": "Refused while the app root exists; GuardDuty endpoints or groups that block the VPC are reported; then the foundation root is deleted (repositories empty on delete in dev).",
+     "do": "With renewed credentials; refused while the app or the postgres root exists; GuardDuty endpoints or groups that block the VPC are reported; then the foundation root is deleted (repositories empty on delete in dev). The history root is kept.",
      "steps": [
-      "Plan or destroy"
+      "Plan or destroy",
+      "CloudFormation: renew the credentials for the foundation",
+      "CloudFormation: destroy the foundation"
      ],
      "if": "mode is destroy",
      "lines": [
-      150
+      150,
+      165,
+      175
      ]
     },
     {
@@ -1150,16 +1160,16 @@ const DATA = {
      ],
      "if": "IAC_TOOL is terraform",
      "lines": [
-      164,
-      176,
-      185,
-      193,
-      202,
-      212,
+      184,
+      196,
+      205,
+      213,
       222,
       232,
       242,
-      252
+      252,
+      262,
+      272
      ]
     },
     {
@@ -1170,7 +1180,7 @@ const DATA = {
      ],
      "if": "mode is destroy and scope is environment",
      "lines": [
-      264
+      284
      ]
     }
    ]
@@ -1943,7 +1953,7 @@ const DATA = {
    "group": "Deploy DEV",
    "title": "Manual deploy of dev",
    "desc": "Run Deploy DEV from develop with the default mode deploy. CI runs first; then one deploy job in the dev GitHub environment. A Destroy DEV in progress makes it wait (same concurrency group).",
-   "result": "dev is up to date: foundation root, migration, app root, smoke test green, prod nested policies rehearsed on dev.",
+   "result": "dev is up to date: foundation root, postgres root and migration, app root, smoke test green, prod nested policies rehearsed on dev.",
    "trigger": {
     "type": "manual",
     "title": "Run Deploy DEV",
@@ -2334,7 +2344,7 @@ const DATA = {
    "id": "dev-late",
    "group": "Deploy DEV",
    "title": "Too close to the NAT off time",
-   "desc": "Deploy DEV starts less than 75 minutes before 22:00 Panama time.",
+   "desc": "Deploy DEV starts less than 100 minutes before 22:00 Panama time.",
    "result": "Red at the front checks: the NAT would be deleted in the middle of the release. Run it again in the morning.",
    "trigger": {
     "type": "manual",
@@ -2998,7 +3008,7 @@ const DATA = {
    "group": "Deploy PROD",
    "title": "Manual deploy of prod",
    "desc": "Run Deploy PROD from main (mode deploy, no inputs). Required reviewers, if any, are set in the prod GitHub environment, not in this repository.",
-   "result": "prod is up to date and protected: termination protection and stack policies on both roots and the listed nested stacks.",
+   "result": "prod is up to date and protected: termination protection and stack policies on every root and the listed nested stacks.",
    "trigger": {
     "type": "manual",
     "title": "Run Deploy PROD",
@@ -3447,7 +3457,7 @@ const DATA = {
    "group": "Destroy DEV",
    "title": "Destroy dev",
    "desc": "mode destroy and the repository name typed in confirm. Waits for a running deploy of dev (same concurrency group).",
-   "result": "dev is empty: NAT off, bucket emptied, app root then foundation root deleted, pending secrets freed, leftover check green.",
+   "result": "dev is empty: NAT off, bucket emptied, app, postgres and foundation roots deleted (history kept), pending secrets freed, leftover check green.",
    "trigger": {
     "type": "manual",
     "title": "Run Destroy DEV",

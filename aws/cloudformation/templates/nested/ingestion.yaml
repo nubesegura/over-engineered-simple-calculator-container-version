@@ -74,6 +74,24 @@ Parameters:
     Type: String
     Description: ARN of the dead-letter queue of the rule targets
 
+  DataStore:
+    Type: String
+    Description: Data store of the services; postgres (database and cache) or dynamodb (history table, dev only)
+    AllowedValues: [postgres, dynamodb]
+    Default: postgres
+
+  HistoryTableName:
+    Type: String
+    Description: Name of the history table (dev, both data stores)
+
+  HistoryTableArn:
+    Type: String
+    Description: ARN of the history table; empty with the postgres data store
+
+  HistoryKmsKeyArn:
+    Type: String
+    Description: ARN of the key of the history table; empty with the postgres data store
+
   AppSecretArn:
     Type: String
     Description: ARN of the application secret
@@ -83,7 +101,9 @@ Parameters:
     Description: DNS name of the database instance
 
   DbPort:
-    Type: Number
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[0-9]+$
     Description: Port of the database instance
 
   DbName:
@@ -101,6 +121,9 @@ Parameters:
   IngestBucketArn:
     Type: String
     Description: ARN of the ingestion bucket
+
+Conditions:
+  IsPostgres: !Equals [!Ref DataStore, postgres]
 
 Resources:
   LogGroup:
@@ -151,7 +174,8 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub "${LogGroup.Arn}:*"
 
-  # Task role: the application secret, the bucket prefixes it needs, the key and the alerts topic. No ListBucket.
+  # Task role: the data store (application secret or history table), the bucket prefixes it needs, the keys and
+  # the alerts topic. No ListBucket.
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -175,17 +199,32 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadApplicationSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref AppSecretArn
-              - Sid: DecryptSecretWithEnvironmentKey
-                Effect: Allow
-                Action: kms:Decrypt
-                Resource: !Ref KmsKeyArn
-                Condition:
-                  StringEquals:
-                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+              - !If
+                - IsPostgres
+                - Sid: ReadApplicationSecret
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref AppSecretArn
+                - Sid: WriteHistoryTable
+                  Effect: Allow
+                  Action: dynamodb:PutItem
+                  Resource: !Ref HistoryTableArn
+              - !If
+                - IsPostgres
+                - Sid: DecryptSecretWithEnvironmentKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref KmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - Sid: DecryptWithTableKey
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref HistoryKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
               - Sid: ReadAndRemoveIncoming
                 Effect: Allow
                 Action:
@@ -253,18 +292,45 @@ Resources:
               Value: !Ref EnvironmentType
             - Name: SERVICE_NAME
               Value: ingest
-            - Name: APP_SECRET_ARN
-              Value: !Ref AppSecretArn
-            - Name: DB_HOST
-              Value: !Ref DbEndpointAddress
-            - Name: DB_PORT
-              Value: !Ref DbPort
-            - Name: DB_NAME
-              Value: !Ref DbName
+            - !If
+              - IsPostgres
+              - Name: APP_SECRET_ARN
+                Value: !Ref AppSecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_HOST
+                Value: !Ref DbEndpointAddress
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_PORT
+                Value: !Ref DbPort
+              - !Ref AWS::NoValue
+            - !If
+              - IsPostgres
+              - Name: DB_NAME
+                Value: !Ref DbName
+              - !Ref AWS::NoValue
             - Name: ALERT_TOPIC_ARN
               Value: !Ref AlertTopicArn
             - Name: CORS_ALLOWED_ORIGIN
               Value: !Ref WebOrigin
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: DATA_STORE
+                Value: !Ref DataStore
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: HISTORY_TABLE_NAME
+                Value: !Ref HistoryTableName
+            - !If
+              - IsPostgres
+              - !Ref AWS::NoValue
+              - Name: AWS_ACCOUNT_ID_ENDPOINT_MODE
+                Value: disabled
           # Non-blocking: stdout never stalls the task while the log endpoint is unreachable (NAT off).
           LogConfiguration:
             LogDriver: awslogs
@@ -375,7 +441,8 @@ Resources:
           DeadLetterConfig:
             Arn: !Ref DeadLetterQueueArn
 
-  # Rule 2: any task of this cluster that stops with a non-zero exit code or never starts alerts.
+  # Rule 2: any task of this cluster whose container exits with a non-zero code or that never starts alerts; tasks
+  # that the scheduler stops (night stop, deployments) do not: failed health checks reach the healthy host alarms.
   TaskFailedRule:
     Type: AWS::Events::Rule
     Properties:
@@ -393,6 +460,7 @@ Resources:
             - containers:
                 exitCode:
                   - anything-but: 0
+              stopCode: [EssentialContainerExited]
             - stopCode: [TaskFailedToStart]
       Targets:
         - Id: alerts-topic

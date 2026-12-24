@@ -1,9 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Alarms nested stack of the app root: CPU, memory and healthy hosts per service, load balancer and target
-  5XX, database storage, connections and CPU, and failed invocations of the ingest rule (21 alarms). Every
-  alarm notifies the alerts topic and states how it treats missing data. The dead-letter queue, NAT scheduler
-  and rotation alarms live in the foundation stacks.
+  5XX, and failed invocations of the ingest rule (18 alarms), plus the two
+  throttle alarms of the history table in dev. Every
+  alarm notifies the alerts topic and states how it treats missing data. The dead-letter queue and NAT scheduler
+  alarms live in the foundation stacks, the database and rotation alarms in the postgres stacks.
 
 Parameters:
   EnvironmentType:
@@ -29,9 +30,9 @@ Parameters:
     Type: String
     Description: ARN of the ECS cluster (its name is the ClusterName dimension)
 
-  DbInstanceIdentifier:
+  HistoryTableName:
     Type: String
-    Description: Identifier of the database instance
+    Description: Name of the history table (dev only)
 
   LoadBalancerFullName:
     Type: String
@@ -56,18 +57,6 @@ Parameters:
   AlarmTarget5xxCount:
     Type: Number
     Description: Target 5XX responses in 5 minutes above which the alarm is raised
-
-  AlarmDbFreeStorageBytes:
-    Type: Number
-    Description: Free database storage in bytes below which the alarm is raised
-
-  AlarmDbConnections:
-    Type: Number
-    Description: Database connections above which the alarm is raised
-
-  AlarmDbCpuPercent:
-    Type: Number
-    Description: Average database CPU percent that raises the alarm
 
   ServiceNameAdd:
     Type: String
@@ -108,6 +97,9 @@ Parameters:
   TargetGroupFullNameHistory:
     Type: String
     Description: targetgroup/<name>/<id> of the history target group
+
+Conditions:
+  IsDev: !Equals [!Ref EnvironmentType, dev]
 
 Resources:
   # add: a restarting service publishes no CPU or memory datapoints (notBreaching); healthy hosts covers that.
@@ -484,62 +476,45 @@ Resources:
       AlarmActions:
         - !Ref AlertTopicArn
 
-  # Database alarms: an instance that stops reporting is a problem (breaching).
-  DbFreeStorageAlarm:
+  # Any throttled read of the history table, with either data store.
+  HistoryReadThrottlesAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsDev
     Properties:
-      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-free-storage-${EnvironmentType}"
-      AlarmDescription: !Sub "The database has less than ${AlarmDbFreeStorageBytes} bytes of free storage"
-      Namespace: AWS/RDS
-      MetricName: FreeStorageSpace
-      Statistic: Minimum
-      Period: 300
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-history-read-throttles-${EnvironmentType}"
+      AlarmDescription: The history table throttled read requests
+      Namespace: AWS/DynamoDB
+      MetricName: ReadThrottleEvents
+      Statistic: Sum
+      Period: 60
       EvaluationPeriods: 1
-      Threshold: !Ref AlarmDbFreeStorageBytes
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
       Dimensions:
-        - Name: DBInstanceIdentifier
-          Value: !Ref DbInstanceIdentifier
+        - Name: TableName
+          Value: !Ref HistoryTableName
       AlarmActions:
         - !Ref AlertTopicArn
 
-  DbConnectionsAlarm:
+  # Any throttled write of the history table, with either data store.
+  HistoryWriteThrottlesAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsDev
     Properties:
-      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-connections-${EnvironmentType}"
-      AlarmDescription: !Sub "The database has more than ${AlarmDbConnections} connections"
-      Namespace: AWS/RDS
-      MetricName: DatabaseConnections
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 2
-      Threshold: !Ref AlarmDbConnections
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-history-write-throttles-${EnvironmentType}"
+      AlarmDescription: The history table throttled write requests
+      Namespace: AWS/DynamoDB
+      MetricName: WriteThrottleEvents
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
       ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: breaching
+      TreatMissingData: notBreaching
       Dimensions:
-        - Name: DBInstanceIdentifier
-          Value: !Ref DbInstanceIdentifier
-      AlarmActions:
-        - !Ref AlertTopicArn
-
-  DbCpuAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-cpu-${EnvironmentType}"
-      AlarmDescription: !Sub "Database CPU utilization is above ${AlarmDbCpuPercent} percent"
-      Namespace: AWS/RDS
-      MetricName: CPUUtilization
-      Statistic: Average
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
-      Threshold: !Ref AlarmDbCpuPercent
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: breaching
-      Dimensions:
-        - Name: DBInstanceIdentifier
-          Value: !Ref DbInstanceIdentifier
+        - Name: TableName
+          Value: !Ref HistoryTableName
       AlarmActions:
         - !Ref AlertTopicArn
 
@@ -562,3 +537,28 @@ Resources:
           Value: !Ref IngestRuleName
       AlarmActions:
         - !Ref AlertTopicArn
+
+Outputs:
+  HealthyHostsAlarmNameAdd:
+    Description: Name of the healthy hosts alarm of add (night mute)
+    Value: !Ref HealthyHostsAlarmAdd
+
+  HealthyHostsAlarmNameSub:
+    Description: Name of the healthy hosts alarm of sub (night mute)
+    Value: !Ref HealthyHostsAlarmSub
+
+  HealthyHostsAlarmNameMul:
+    Description: Name of the healthy hosts alarm of mul (night mute)
+    Value: !Ref HealthyHostsAlarmMul
+
+  HealthyHostsAlarmNameDiv:
+    Description: Name of the healthy hosts alarm of div (night mute)
+    Value: !Ref HealthyHostsAlarmDiv
+
+  HealthyHostsAlarmNameHistory:
+    Description: Name of the healthy hosts alarm of history (night mute)
+    Value: !Ref HealthyHostsAlarmHistory
+
+  Alb5xxAlarmName:
+    Description: Name of the load balancer 5XX alarm (night mute)
+    Value: !Ref Alb5xxAlarm

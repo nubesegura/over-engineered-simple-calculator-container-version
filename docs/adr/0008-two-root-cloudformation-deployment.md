@@ -1,6 +1,6 @@
 # ADR 0008: CloudFormation only, two root stacks, guarded change sets
 
-Status: Accepted (2026-12-17). Supersedes the deployment part of [ADR 0007](0007-cloudformation-deploy-terraform-reference.md). Amended 2026-12-22 by [ADR 0009](0009-terraform-offline-reference.md): `dev` can use, and uses, Terraform; this decision still holds for the CloudFormation path and for `prod`.
+Status: Accepted (2026-12-17). Supersedes the deployment part of [ADR 0007](0007-cloudformation-deploy-terraform-reference.md). Amended 2026-12-22 by [ADR 0009](0009-terraform-offline-reference.md): `dev` can use, and uses, Terraform; this decision still holds for the CloudFormation path and for `prod`. Amended 2026-12-24 by [ADR 0012](0012-four-cloudformation-roots.md): there are now up to four root stacks, and `IAC_TOOL` may be `terraform` in `dev`.
 
 ## Context
 

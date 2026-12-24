@@ -6,7 +6,7 @@ name: Deploy (reusable)
 # and variables and, for prod, the manual approval gate. The input mode is "deploy" (default), "review-only"
 # or "evidence" (dev only): the last two stop after the change sets and execute nothing.
 # IAC_TOOL picks the path: unset or cloudformation, or terraform (dev only; Terragrunt units, tf-units action).
-# DATA_STORE picks the data store of the terraform path: unset or postgres, or dynamodb (no database, rotation or cache).
+# DATA_STORE picks the data store of either path: unset or postgres, or dynamodb (dev only; no database, rotation or cache).
 # No id-like value is written to GITHUB_OUTPUT, the step summary or annotations: the scripts mask what they read.
 on:
   workflow_call:
@@ -59,7 +59,7 @@ jobs:
       cancel-in-progress: false
     env:
       IAC_TOOL: ${{ vars.IAC_TOOL || 'cloudformation' }}
-      DATA_STORE: ${{ vars.DATA_STORE || 'postgres' }} # read by the unit files and cfn_deploy.py
+      DATA_STORE: ${{ vars.DATA_STORE || 'postgres' }} # read by the unit files and the scripts
       # The Cognito values (GitHub environment variables) and SUPPORT_EMAIL (secret) are set only on the
       # steps that read them, through env:, and are never printed.
     steps:
@@ -68,10 +68,9 @@ jobs:
         env:
           TARGET: ${{ inputs.environment }}
         run: |
-          selection="$DATA_STORE:$IAC_TOOL:$TARGET"
           if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL:$TARGET" != "terraform:dev" ] ||
-            { [ "$DATA_STORE" != "postgres" ] && [ "$selection" != "dynamodb:terraform:dev" ]; }; then
-            echo "::error::Unsupported value for the IAC_TOOL variable. Use cloudformation (default), or terraform for dev only. DATA_STORE is postgres (default), or dynamodb for dev with terraform."
+            { [ "$DATA_STORE" != "postgres" ] && [ "$DATA_STORE:$TARGET" != "dynamodb:dev" ]; }; then
+            echo "::error::Unsupported value for the IAC_TOOL variable. Use cloudformation (default), or terraform for dev only. DATA_STORE is postgres (default), or dynamodb for dev."
             exit 1
           fi
 
@@ -166,8 +165,8 @@ jobs:
       - name: Package the helper functions
         if: ${{ env.IAC_TOOL == 'terraform' }}
         run: |
-          build="$RUNNER_TEMP/oecalc-ecs-dev/foundation/build"
-          for item in NAT_SCHEDULER:SchedulerStack/NatSchedulerFunction DB_ROTATION:RotationStack/RotationFunction; do
+          build="$RUNNER_TEMP/oecalc-ecs-dev"
+          for item in NAT_SCHEDULER:foundation/build/SchedulerStack/NatSchedulerFunction DB_ROTATION:postgres/build/RotationStack/RotationFunction; do
             zip_path="$RUNNER_TEMP/${item%%:*}.zip"
             cd "$build/${item#*:}"
             find . -exec touch -h -d @315532800 {} +
@@ -195,10 +194,12 @@ jobs:
           role-session-name: gha-${{ inputs.environment }}-${{ github.run_id }}
           support-email-set: ${{ secrets.SUPPORT_EMAIL != '' }}
           check-bucket: "true"
+          check-history-owner: "true"
 
-      # The script runs the order of the design: package, foundation change set (guard, execute, skipped when
-      # empty), default security group lock, NAT on, image push, migration task, app change set (guard, execute).
-      # Modes review-only and evidence stop after the change sets and execute nothing.
+      # The script runs the order of the design: history (dev) and foundation change sets (guard, execute, skipped
+      # when empty), default security group lock, NAT on, image push and, with postgres, its change set and the
+      # migration task. Mode deploy stops there: the app root is in the second half, with a new session.
+      # Modes review-only and evidence create every change set in this step and execute nothing.
       - name: Deploy
         if: ${{ env.IAC_TOOL == 'cloudformation' }}
         env:
@@ -213,7 +214,31 @@ jobs:
           FLAGS=()
           if [ "$MODE" = "review-only" ]; then FLAGS+=(--review-only); fi
           if [ "$MODE" = "evidence" ]; then FLAGS+=(--evidence); fi
+          if [ "$MODE" = "deploy" ]; then FLAGS+=(--half first); fi
           python aws/scripts/cfn_deploy.py deploy --env "$TARGET" "${FLAGS[@]}"
+
+      - name: "CloudFormation: renew the credentials"
+        if: ${{ env.IAC_TOOL == 'cloudformation' && inputs.mode == 'deploy' }}
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: gha-${{ inputs.environment }}-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      # App change set, then in dev the wake-up of services stopped at night and the inputs of the proof; in prod
+      # the termination protection and stack policies.
+      - name: "CloudFormation: app"
+        if: ${{ env.IAC_TOOL == 'cloudformation' && inputs.mode == 'deploy' }}
+        env:
+          TARGET: ${{ inputs.environment }}
+          IMAGE_TAG: ${{ github.sha }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
+          COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
+        run: |
+          python aws/scripts/cfn_deploy.py deploy --env "$TARGET" --half last --proof-outputs "$RUNNER_TEMP/tf/outputs"
 
       # Terraform path: plan, check and apply, one unit at a time. Mode review-only plans every unit and applies nothing.
       # Units applied before the pipeline steps; a review plans every unit of the data store in one call.
@@ -298,11 +323,12 @@ jobs:
           units: ${{ env.TF_APP_UNITS }}
           mode: ${{ inputs.mode }}
 
-      # The services do not wait in the apply, so this step proves the result: every service runs the task definition
-      # just applied (an automatic rollback fails), and one fixed row (year 2000) goes through the ingest task of the
-      # new revision. AWS messages go to a file; only the error code and operation reach the log.
-      - name: "Terraform: proof of the deployment"
-        if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'deploy' }}
+      # Dev only, both tools (it writes a test row): every service runs the task definition just deployed (an
+      # automatic rollback or an old revision fails), and one fixed row (year 2000) goes through the ingest task of
+      # the new revision. The inputs are the unit outputs, or the files of the CloudFormation app step.
+      # AWS messages go to a file; only the error code and operation reach the log.
+      - name: "Proof of the deployment"
+        if: ${{ inputs.mode == 'deploy' && inputs.environment == 'dev' }}
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: |
@@ -369,4 +395,9 @@ jobs:
         if: ${{ inputs.environment == 'dev' && inputs.mode == 'deploy' && env.IAC_TOOL == 'cloudformation' }}
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
-        run: python aws/scripts/cfn_deploy.py check-nested-policy --env dev
+        run: |
+          if [ "$DATA_STORE" != "postgres" ]; then
+            echo "Skipped: only a postgres deploy has every nested stack to rehearse on"
+            exit 0
+          fi
+          python aws/scripts/cfn_deploy.py check-nested-policy --env dev

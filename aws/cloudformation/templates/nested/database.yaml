@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Database nested stack of the foundation root: DB subnet group, parameter group, exported engine log
-  groups (prod), the PostgreSQL 17 instance with its master secret managed by RDS, and the rotation
-  schedule of that secret. The instance is declared twice (dev: Delete, prod: final snapshot) because
+  Database nested stack of the postgres root: DB subnet group, parameter group, exported engine log
+  groups (prod), the PostgreSQL 17 instance with its master secret managed by RDS, the rotation
+  schedule of that secret and the three database alarms. The instance is declared twice (dev: Delete, prod: final snapshot) because
   DeletionPolicy takes literal values only.
 
 Parameters:
@@ -88,6 +88,22 @@ Parameters:
     Description: Days between rotations of the master secret managed by RDS
     Default: 3
     MinValue: 1
+
+  AlertTopicArn:
+    Type: String
+    Description: ARN of the alerts topic, the action of every alarm
+
+  AlarmDbFreeStorageBytes:
+    Type: Number
+    Description: Free database storage in bytes below which the alarm is raised
+
+  AlarmDbConnections:
+    Type: Number
+    Description: Database connections above which the alarm is raised
+
+  AlarmDbCpuPercent:
+    Type: Number
+    Description: Average database CPU percent that raises the alarm
 
 Conditions:
   IsProd: !Equals [!Ref EnvironmentType, prod]
@@ -233,6 +249,65 @@ Resources:
       RotateImmediatelyOnUpdate: false
       RotationRules:
         AutomaticallyAfterDays: !Ref MasterRotationDays
+
+  # Database alarms: an instance that stops reporting is a problem (breaching).
+  DbFreeStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-free-storage-${EnvironmentType}"
+      AlarmDescription: !Sub "The database has less than ${AlarmDbFreeStorageBytes} bytes of free storage"
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref AlarmDbFreeStorageBytes
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !If [IsProd, !Ref DbInstanceProd, !Ref DbInstanceDev]
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  DbConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-connections-${EnvironmentType}"
+      AlarmDescription: !Sub "The database has more than ${AlarmDbConnections} connections"
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref AlarmDbConnections
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !If [IsProd, !Ref DbInstanceProd, !Ref DbInstanceDev]
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${StrippedRegion}-${Context}-ecs-db-cpu-${EnvironmentType}"
+      AlarmDescription: !Sub "Database CPU utilization is above ${AlarmDbCpuPercent} percent"
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref AlarmDbCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !If [IsProd, !Ref DbInstanceProd, !Ref DbInstanceDev]
+      AlarmActions:
+        - !Ref AlertTopicArn
 
 Outputs:
   EndpointAddress:

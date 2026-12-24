@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Cache nested stack of the foundation root: ElastiCache subnet group, the cache security group (Redis
+  Cache nested stack of the postgres root: ElastiCache subnet group, the cache security group (Redis
   port from the services group only, no usable egress) with the matching services egress rule, and the
   single-node Redis OSS replication group with encryption at rest and in transit.
 

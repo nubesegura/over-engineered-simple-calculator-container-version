@@ -4,29 +4,33 @@ The AWS infrastructure of this repository is written twice: CloudFormation, with
 (`aws/cloudformation/`), and Terraform with Terragrunt (`aws/terraform/`). This page maps each Terraform resource to the
 CloudFormation resource or property that creates the same thing, so a change in one tool can be carried to the other.
 
-As [architecture.md](architecture.md) describes, `dev` is deployed with Terraform and Terragrunt, unit by unit (13 units), and
-`prod` is defined in CloudFormation and has not been deployed.
+As [architecture.md](architecture.md) describes, `dev` is deployed with Terraform and Terragrunt, unit by unit (15 units,
+11 of them with `DATA_STORE=dynamodb`), and `prod` is defined in CloudFormation and has not been deployed. The CloudFormation
+definition of this version has never been deployed.
 
 ## Units and stacks
 
 Units are in `aws/terraform/environments/dev/`, components in `aws/terraform/components/`, templates in
-`aws/cloudformation/templates/`. The stacks form two roots: `root-foundation.yaml` and `root-app.yaml`.
+`aws/cloudformation/templates/`. The stacks form four roots: `root-history.yaml` (`dev` only, no nested stack),
+`root-foundation.yaml`, `root-postgres.yaml` (absent with `dynamodb`) and `root-app.yaml`.
 
-| Terragrunt unit | Terraform component | CloudFormation nested template (logical id) | Root |
+| Terragrunt unit | Terraform component | CloudFormation template (logical id) | Root |
 |---|---|---|---|
+| `history-store` | `history-store` | `root-history.yaml` | history |
 | `network` | `network` | `nested/network.yaml` (`NetworkStack`) | foundation |
 | `security` | `security` | `nested/security.yaml` (`SecurityStack`) | foundation |
 | `nat-scheduler` | `nat-scheduler` | `nested/scheduler.yaml` (`SchedulerStack`) | foundation |
 | `registry` | `registry` | `nested/registry.yaml` (`RegistryStack`) | foundation |
 | `storage` | `storage` | `nested/storage.yaml` (`StorageStack`) | foundation |
-| `database` | `database` | `nested/database.yaml` (`DatabaseStack`) | foundation |
-| `db-rotation` | `db-rotation` | `nested/rotation.yaml` (`RotationStack`) | foundation |
 | `cluster` | `cluster` | `nested/cluster.yaml` (`ClusterStack`) | foundation |
-| `cache` | `cache` | `nested/cache.yaml` (`CacheStack`) | foundation |
+| `database` | `database` | `nested/database.yaml` (`DatabaseStack`) | postgres |
+| `db-rotation` | `db-rotation` | `nested/rotation.yaml` (`RotationStack`), `nested/migration.yaml` (`MigrationStack`) | postgres |
+| `db-rotation-schedule` | `db-rotation-schedule` | `AppSecretRotation` in `nested/rotation.yaml` | postgres |
+| `cache` | `cache` | `nested/cache.yaml` (`CacheStack`) | postgres |
 | `edge` | `edge` | `nested/edge.yaml` (`EdgeStack`) | app |
-| `services` | `services` | `nested/services.yaml` (`ServicesStack`) | app |
+| `services` | `services` | `nested/services.yaml` (`ServicesStack`), `nested/night-stop.yaml` (`NightStopStack`, `dev`) | app |
 | `ingestion` | `ingestion` | `nested/ingestion.yaml` (`IngestionStack`) | app |
-| `alarms` | `alarms` | `nested/alarms.yaml` (`AlarmsStack`) | app |
+| `alarms` | `alarms` | `nested/alarms.yaml` (`AlarmsStack`), mute rule in `nested/night-stop.yaml` | app |
 
 ## Blocks
 
@@ -34,7 +38,7 @@ Blocks come from `nubesegura-terraform-modules`; the tags and their commits are 
 
 | Block | Tag | Module names here (component) | CloudFormation resources it replaces |
 |---|---|---|---|
-| `kms-key` | `v0.2.0` | `kms` (security) | KMS key and alias |
+| `kms-key` | `v0.2.0` | `kms` (security, history-store) | KMS key and alias |
 | `sns-topic` | `v0.2.0` | `alerts` (security) | SNS topic, topic policy, email subscription |
 | `sqs-queue` | `v0.2.0` | `dead_letter` (security) | SQS queue, queue policy, queue alarm |
 | `vpc` | `v0.2.0` | `vpc` (network) | VPC, subnets, gateway, routes, S3 endpoint, Elastic IP |
@@ -51,10 +55,11 @@ Blocks come from `nubesegura-terraform-modules`; the tags and their commits are 
 | `eventbridge-rule` | `v0.4.0` | `ingest_rule`, `task_failed_rule` (ingestion) | Events rules with their targets |
 | `elasticache-redis` | `v0.3.0` | `cache` (cache) | Cache subnet group and replication group |
 | `ecs-cluster` | `v0.4.0` | `cluster` (cluster) | ECS cluster |
-| `ecs-task` | `v0.4.0` | `migrate` (cluster), `task` (services, ingestion) | Task definition, log group, execution and task roles |
+| `ecs-task` | `v0.4.0` | `migrate` (db-rotation), `task` (services, ingestion) | Task definition, log group, execution and task roles |
 | `ecs-service` | `v0.4.0` | `service` (services) | ECS service |
 | `alb` | `v0.4.0` | `alb` (edge) | Load balancer, listeners, target groups, rules, web ACL association |
-| `cloudwatch-alarm` | `v0.5.0` | `alarms` (alarms) | Metric alarms |
+| `cloudwatch-alarm` | `v0.5.0` | `alarms` (alarms, database) | Metric alarms |
+| `dynamodb-table` | `v0.7.0` | `table` (history-store) | DynamoDB table |
 
 ## Resource types
 
@@ -67,6 +72,14 @@ Blocks come from `nubesegura-terraform-modules`; the tags and their commits are 
 - **Terraform only** / **CloudFormation only** - no counterpart.
 
 In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is one of those, `Ingest` or `Migrate`.
+
+### history-store
+
+| Terraform | Block | CloudFormation | Kind |
+|---|---|---|---|
+| `module.kms` -> `aws_kms_key.this`, `aws_kms_alias.this` | `kms-key` | `HistoryKey`, `HistoryKeyAlias` | 1:1 |
+| `module.table` -> `aws_dynamodb_table` | `dynamodb-table` | `HistoryTable` (`AWS::DynamoDB::Table`) | 1:1 |
+| `prevent_destroy` of the unit | - | `DeletionPolicy: RetainExceptOnCreate`, `UpdateReplacePolicy: Retain`, and no delete path | Property |
 
 ### security
 
@@ -94,6 +107,7 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `module.vpc` -> `aws_route_table_association.public` | `vpc` | `PublicSubnetARouteTableAssociation`, `PublicSubnetBRouteTableAssociation` | 1:1 |
 | `module.vpc` -> `aws_route_table_association.private` | `vpc` | `PrivateSubnetARouteTableAssociation`, `PrivateSubnetBRouteTableAssociation` | 1:1 |
 | `module.vpc` -> `aws_vpc_endpoint.s3` | `vpc` | `S3Endpoint` (`AWS::EC2::VPCEndpoint`) | 1:1 |
+| `aws_vpc_endpoint.dynamodb` | component | `DynamoDbEndpoint` (`AWS::EC2::VPCEndpoint`) | 1:1 |
 | `module.vpc` -> `aws_eip.nat` | `vpc` | `NatEip` (`AWS::EC2::EIP`) | 1:1 |
 | `module.vpc` -> `aws_default_security_group.this` | `vpc` | No resource; the deploy script locks the default group | Terraform only |
 | `module.sg_*` -> `aws_security_group.this` | `security-group` | `AlbSecurityGroup`, `SvcSecurityGroup`, `JobSecurityGroup`, `DbSecurityGroup` (`AWS::EC2::SecurityGroup`) | 1:1 |
@@ -133,9 +147,10 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `module.database` -> `aws_db_instance.this` | `rds-postgres` | `DbInstanceDev`, `DbInstanceProd` (`AWS::RDS::DBInstance`) | 1:1 |
 | `module.database` -> `aws_cloudwatch_log_group.engine` (when exported) | `rds-postgres` | `PostgresqlLogGroup`, `UpgradeLogGroup` (`AWS::Logs::LogGroup`) | 1:1 |
 | `module.database` -> `aws_secretsmanager_secret_rotation.master` | `rds-postgres` | `MasterSecretRotation` (`AWS::SecretsManager::RotationSchedule`) | 1:1 |
+| `module.alarms` -> `aws_cloudwatch_metric_alarm` x3 | `cloudwatch-alarm` | `DbFreeStorageAlarm`, `DbConnectionsAlarm`, `DbCpuAlarm` (in `nested/database.yaml`) | 1:1 |
 | `module.secret` -> `aws_secretsmanager_secret.this` | `secretsmanager-secret` | `AppSecretDev`, `AppSecretProd` (`AWS::SecretsManager::Secret`) | 1:1 |
 | `module.secret` -> `aws_secretsmanager_secret_policy.this` | `secretsmanager-secret` | `AppSecretPolicy` (`AWS::SecretsManager::ResourcePolicy`) | 1:1 |
-| `module.secret` -> `aws_secretsmanager_secret_rotation.this` (`rotation_enabled`) | `secretsmanager-secret` | `AppSecretRotation` (`AWS::SecretsManager::RotationSchedule`) | 1:1; not created in Terraform `dev` (`rotation_enabled = false`) |
+| `aws_secretsmanager_secret_rotation.app` (unit `db-rotation-schedule`) | component | `AppSecretRotation` (`AWS::SecretsManager::RotationSchedule`) | 1:1 |
 | `module.function` -> `aws_lambda_function.this` | `lambda-function` | `RotationFunction` (`AWS::Serverless::Function`) | SAM |
 | `module.function` -> `aws_iam_role.this`, `aws_iam_role_policy.this` | `lambda-function` | `FunctionRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
 | `module.function` -> `aws_cloudwatch_log_group.this` | `lambda-function` | `FunctionLogGroup` (`AWS::Logs::LogGroup`) | 1:1 |
@@ -143,17 +158,17 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `aws_lambda_permission.secrets_manager` | component | `SecretsManagerPermission` (`AWS::Lambda::Permission`) | 1:1 |
 | `terraform_data.rotation_function` | component | `DependsOn: SecretsManagerPermission` of `AppSecretRotation` | Property |
 | `module.rotation_failed` -> `aws_cloudwatch_event_rule.this`, `aws_cloudwatch_event_target.this` | `eventbridge-rule` | `RotationFailedRule` (`AWS::Events::Rule`, with `Targets`) | 1:1, Property |
+| `module.migrate` -> `aws_ecs_task_definition.this` | `ecs-task` | `MigrateTaskDefinition` in `MigrationStack` (`AWS::ECS::TaskDefinition`) | 1:1 |
+| `module.migrate` -> `aws_cloudwatch_log_group.this` | `ecs-task` | `MigrateLogGroup` (`AWS::Logs::LogGroup`) | 1:1 |
+| `module.migrate` -> `aws_iam_role.execution`, `aws_iam_role_policy.execution` | `ecs-task` | `MigrateExecRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
+| `module.migrate` -> `aws_iam_role.task`, `aws_iam_role_policy.task` | `ecs-task` | `MigrateTaskRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
+| `aws_secretsmanager_secret_policy.master` | component | `MasterSecretPolicy` (`AWS::SecretsManager::ResourcePolicy`) | 1:1 |
 
 ### cluster and cache
 
 | Terraform | Block | CloudFormation | Kind |
 |---|---|---|---|
 | `module.cluster` -> `aws_ecs_cluster.this` | `ecs-cluster` | `Cluster` (`AWS::ECS::Cluster`) | 1:1 |
-| `module.migrate` -> `aws_ecs_task_definition.this` | `ecs-task` | `MigrateTaskDefinition` (`AWS::ECS::TaskDefinition`) | 1:1 |
-| `module.migrate` -> `aws_cloudwatch_log_group.this` | `ecs-task` | `MigrateLogGroup` (`AWS::Logs::LogGroup`) | 1:1 |
-| `module.migrate` -> `aws_iam_role.execution`, `aws_iam_role_policy.execution` | `ecs-task` | `MigrateExecRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
-| `module.migrate` -> `aws_iam_role.task`, `aws_iam_role_policy.task` | `ecs-task` | `MigrateTaskRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
-| `aws_secretsmanager_secret_policy.master` | component | `MasterSecretPolicy` (`AWS::SecretsManager::ResourcePolicy`) | 1:1 |
 | `module.sg_cache` -> `aws_security_group.this` | `security-group` | `CacheSecurityGroup` (`AWS::EC2::SecurityGroup`) | 1:1 |
 | `module.sg_cache` -> `aws_vpc_security_group_ingress_rule.this` | `security-group` | `SecurityGroupIngress` of `CacheSecurityGroup` | Property |
 | `aws_vpc_security_group_egress_rule.services_to_cache` | component | `SvcToCacheEgress` (`AWS::EC2::SecurityGroupEgress`) | 1:1 |
@@ -182,6 +197,8 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `module.task` -> `aws_iam_role.execution`, `aws_iam_role_policy.execution` | `ecs-task` | `ExecRole<Svc>` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
 | `module.task` -> `aws_iam_role.task`, `aws_iam_role_policy.task` | `ecs-task` | `TaskRole<Svc>` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
 | `module.service` -> `aws_ecs_service.this` | `ecs-service` | `Service<Svc>` (`AWS::ECS::Service`) | 1:1 |
+| `aws_scheduler_schedule.night` x10 | component | `StopSchedule<Svc>`, `StartSchedule<Svc>` (`AWS::Scheduler::Schedule`) | 1:1 |
+| `aws_iam_role.schedules`, `aws_iam_role_policy.schedules` | component | `ScheduleRole` (`AWS::IAM::Role`, with `Policies`) | 1:1, Property |
 | `module.task` -> `aws_ecs_task_definition.this` (ingestion) | `ecs-task` | `TaskDefinition` (`AWS::ECS::TaskDefinition`) | 1:1 |
 | `module.task` -> `aws_cloudwatch_log_group.this` (ingestion) | `ecs-task` | `LogGroup` (`AWS::Logs::LogGroup`) | 1:1 |
 | `module.task` -> execution and task roles with their policies (ingestion) | `ecs-task` | `ExecRole`, `TaskRole` (`AWS::IAM::Role`) | 1:1, Property |
@@ -197,7 +214,8 @@ In logical ids, `<Svc>` is `Add`, `Sub`, `Mul`, `Div` or `History`; `<Img>` is o
 | `this["<svc>-memory"]` | `cloudwatch-alarm` | `ServiceMemoryAlarm<Svc>` | 1:1 |
 | `this["<svc>-healthy-hosts"]` | `cloudwatch-alarm` | `HealthyHostsAlarm<Svc>` | 1:1 |
 | `this["alb-5xx"]`, `this["target-5xx"]` | `cloudwatch-alarm` | `Alb5xxAlarm`, `Target5xxAlarm` | 1:1 |
-| `this["db-free-storage"]`, `this["db-connections"]`, `this["db-cpu"]` | `cloudwatch-alarm` | `DbFreeStorageAlarm`, `DbConnectionsAlarm`, `DbCpuAlarm` | 1:1 |
+| `this["history-read-throttles"]`, `this["history-write-throttles"]` | `cloudwatch-alarm` | `HistoryReadThrottlesAlarm`, `HistoryWriteThrottlesAlarm` (`dev`) | 1:1 |
+| `aws_cloudwatch_alarm_mute_rule.night` | component | `NightMuteRule` (`AWS::CloudWatch::AlarmMuteRule`) | 1:1 |
 | `this["ingest-failed-invocations"]` | `cloudwatch-alarm` | `IngestFailedInvocationsAlarm` | 1:1 |
 
 `<svc>` is `add`, `sub`, `mul`, `div` or `history`. The metric dimensions that CloudFormation receives as parameters
@@ -213,10 +231,13 @@ differ in more than that; it is not exhaustive.
 | `env_type`, `region_code` | `EnvironmentType`, `StrippedRegion` |
 | `instance_class`, `export_engine_logs` (database) | `InstanceClass`, `EnableDbLogExports` |
 | `memory_mb` (task definitions) | `TaskMemory` |
-| `cpu` (services, ingestion), `task_cpu` (cluster) | `TaskCpu` |
+| `cpu` (services, ingestion), `task_cpu` (db-rotation) | `TaskCpu` |
 | `task_port` (network, edge) | `ContainerPort`, `TaskPort` |
 | `db_host` | `DbEndpointAddress` |
-| `desired_count` | None: each service has the literal `DesiredCount: 1` |
+| `data_store` (`DATA_STORE`) | `DataStore` |
+| `history_table_name`, `history_table_arn`, `history_kms_key_arn` | `HistoryTableName`, `HistoryTableArn`, `HistoryKmsKeyArn` |
+| `stop_schedule`, `start_schedule`, `mute_schedule`, `mute_duration` | `ServicesStopSchedule`, `ServicesStartSchedule`, `AlarmMuteSchedule`, `AlarmMuteDuration` |
+| `desired_count` | `ServiceDesiredCount` |
 | `allocated_storage`, `backup_retention_days` (database) | `AllocatedStorageGb`, `DbBackupRetentionDays` |
 | `deletion_protection` (database, edge) | `DbDeletionProtection`, `AlbDeletionProtection` |
 | `node_type` (cache) | `CacheNodeType` |
@@ -224,7 +245,7 @@ differ in more than that; it is not exhaustive.
 | `processed_retention_days`, `rejected_retention_days`, `reports_retention_days` (storage) | `IngestProcessedRetentionDays`, `IngestRejectedRetentionDays`, `IngestReportsRetentionDays` |
 | `off_schedule`, `on_schedule` (nat-scheduler) | `NatOffSchedule`, `NatOnSchedule` |
 | `alert_email` (`SUPPORT_EMAIL`) | `AlertEmail` |
-| `image_tag` in `cluster` (`MIGRATION_IMAGE_TAG`) | `MigrationImageTag` |
+| `image_tag` of `migrate` in `db-rotation` (`MIGRATION_IMAGE_TAG`) | `MigrationImageTag` |
 | `artifact` (`TG_ARTIFACT_BUCKET` and the zip path) | `CodeUri`, packaged by `sam package` |
 | `access_logs_bucket_parameter`, `access_logs_prefix` | `AlbAccessLogsBucketSsmName` (set by the deploy script from `albAccessLogsBucketParameter` in `stacks.json`); prefix from `TagRepoName` and `EnvironmentType` |
 | `address`, `identifier`, `master_secret_name` (database) | `EndpointAddress`, `InstanceIdentifier`, `MasterSecretNamePrefix` |
@@ -236,8 +257,8 @@ differ in more than that; it is not exhaustive.
 | `function_name` (nat-scheduler), `function_role_arn` (db-rotation) | `NatSchedulerFunctionName`, `RotationFunctionRoleArn` |
 
 Both paths publish the same SSM parameters for the API target: `/<context>/<env>/api-backends/ecs/dns-name` and `hosted-zone-id`.
-Terragrunt passes values through `dependency` blocks; CloudFormation through the root templates and, between the two roots,
-through parameters that the deploy script reads from the foundation outputs.
+Terragrunt passes values through `dependency` blocks; CloudFormation through the root templates and, between the roots,
+through parameters that the deploy script reads from the stack outputs.
 
 ## Only in one tool
 
@@ -255,13 +276,14 @@ Terraform only:
 
 Different in `dev`:
 
-- Rotation of the application secret: CloudFormation always declares `AppSecretRotation`; Terraform `dev` sets
-  `rotation_enabled = false` in `env.hcl`, so no rotation schedule exists and the secret does not rotate today. The rotation of
-  the master secret is on in both.
-- Key policy: CloudFormation lists `events.amazonaws.com` inside the `AwsServiceProducers` statement, with an
-  `aws:SourceAccount` condition. Terraform gives it its own statement, `EventBridgeToEncryptedTopics`, without that condition.
+- Creation of the application rotation schedule: CloudFormation declares it in the rotation stack of the postgres root,
+  which is deployed after the NAT is on; Terraform applies it in its own unit after the migration.
 - Sid of the key usage statement: `KeyUsageViaServices` (CloudFormation) and `KeyUsageByAccountPrincipals` (the `kms-key`
   block).
+
+The `dev` environment key of both definitions gives EventBridge its own statement, `EventBridgeToEncryptedTopics`, without a
+source account condition. The `prod` key, defined only in CloudFormation, keeps it inside `AwsServiceProducers`
+([ADR 0012](adr/0012-four-cloudformation-roots.md)).
 
 Declared by a block and not created by this repository:
 

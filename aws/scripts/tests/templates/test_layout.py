@@ -1,4 +1,4 @@
-"""Layout tests of the two root stacks and their nested templates.
+"""Layout tests of the root stacks and their nested templates.
 
 Each rule is a small check function that returns a list of violations. Every
 test runs the check on the real tree (no violation) and on a seeded violation
@@ -18,22 +18,21 @@ import pytest
 Template = dict[str, Any]
 Loader = Callable[[str | Path], Template]
 
-ROOTS = {"foundation": "root-foundation", "app": "root-app"}
+ROOTS = {"history": "root-history", "foundation": "root-foundation", "postgres": "root-postgres", "app": "root-app"}
 ROOT_MAX_BYTES = 45_000
 CHILD_MAX_BYTES = 1_000_000  # CloudFormation limit for a template stored in S3 is 1 MB
-EXPECTED_NESTED = {
+EXPECTED_NESTED: dict[str, list[str]] = {
+    "history": [],
     "foundation": [
         "SecurityStack",
         "NetworkStack",
         "SchedulerStack",
         "RegistryStack",
         "StorageStack",
-        "DatabaseStack",
-        "RotationStack",
         "ClusterStack",
-        "CacheStack",
     ],
-    "app": ["EdgeStack", "ServicesStack", "IngestionStack", "AlarmsStack"],
+    "postgres": ["DatabaseStack", "RotationStack", "MigrationStack", "CacheStack"],
+    "app": ["EdgeStack", "ServicesStack", "IngestionStack", "AlarmsStack", "NightStopStack"],
 }
 
 
@@ -74,8 +73,8 @@ def check_parameters_supplied(
 ) -> list[str]:
     """Every root parameter without a default has a source; no file key is unknown.
 
-    Sources: the parameter files, the runtime parameters of the registry and, for the app root, the
-    foundation outputs. One parameter file feeds both roots: a key must be declared by at least one.
+    Sources: the parameter files, the runtime parameters of the registry and, for the postgres and app roots,
+    the outputs of earlier roots. One parameter file feeds every root: a key must be declared by at least one.
     """
     violations: list[str] = []
     declared_anywhere: set[str] = set()
@@ -87,7 +86,7 @@ def check_parameters_supplied(
         for name, spec in params.items():
             if "Default" in spec or name in runtime.get(root_name, []):
                 continue
-            if root_name == "app" and name in outputs:
+            if root_name in ("app", "postgres") and name in outputs:
                 continue
             for env, content in sorted(parameter_files.items()):
                 if name not in content.get("Parameters", {}):
@@ -197,7 +196,7 @@ def check_template_urls(root: Template, base_dir: Path) -> list[str]:
 
 
 def check_root_files(names: list[str], expected: list[str] | None = None) -> list[str]:
-    """Exactly the two root templates exist; there is no third root or single-template layout."""
+    """Exactly the registered root templates exist; there is no extra root or single-template layout."""
     wanted = expected or sorted(f"{name}.yaml" for name in ROOTS.values())
     violations = [f"{name}: unexpected root template" for name in sorted(set(names) - set(wanted))]
     return violations + [f"{name}: root template missing" for name in sorted(set(wanted) - set(names))]
@@ -233,7 +232,7 @@ def check_registry(
             serverless = "AWS::Serverless" in json.dumps(child.get("Transform"))
             if bool(entry.get("sam")) != serverless:
                 violations.append(f"{entry['logicalId']}: sam flag differs from the Transform of the template")
-        if root_name == "foundation":
+        if root_name in ("foundation", "postgres"):
             missing = sorted(set(spec.get("outputs", [])) - set(root.get("Outputs", {})))
             extra = sorted(set(root.get("Outputs", {})) - set(spec.get("outputs", [])))
             violations += [f"{root_name}: registry output {name} is not an output of the root" for name in missing]
@@ -257,11 +256,16 @@ def check_registry(
 
 
 def test_parameters_are_supplied(
-    foundation_root: Template, app_root: Template, parameter_files: dict[str, Any], stacks: dict[str, Any]
+    history_root: Template,
+    foundation_root: Template,
+    postgres_root: Template,
+    app_root: Template,
+    parameter_files: dict[str, Any],
+    stacks: dict[str, Any],
 ) -> None:
-    roots = {"foundation": foundation_root, "app": app_root}
+    roots = {"history": history_root, "foundation": foundation_root, "postgres": postgres_root, "app": app_root}
     runtime = {name: spec["runtimeParameters"] for name, spec in stacks["roots"].items()}
-    outputs = stacks["roots"]["foundation"]["outputs"]
+    outputs = stacks["roots"]["foundation"]["outputs"] + stacks["roots"]["postgres"]["outputs"]
     assert check_parameters_supplied(roots, parameter_files, runtime, outputs) == []
 
 
@@ -270,9 +274,12 @@ def test_child_parameters_are_passed(
     app_root: Template,
     foundation_nested: dict[str, Template],
     app_nested: dict[str, Template],
+    postgres_root: Template,
+    postgres_nested: dict[str, Template],
 ) -> None:
     assert check_child_parameters_passed(foundation_root, foundation_nested) == []
     assert check_child_parameters_passed(app_root, app_nested) == []
+    assert check_child_parameters_passed(postgres_root, postgres_nested) == []
 
 
 def test_getatt_outputs_exist(
@@ -280,16 +287,19 @@ def test_getatt_outputs_exist(
     app_root: Template,
     foundation_nested: dict[str, Template],
     app_nested: dict[str, Template],
+    postgres_root: Template,
+    postgres_nested: dict[str, Template],
 ) -> None:
     assert check_getatt_outputs(foundation_root, foundation_nested) == []
     assert check_getatt_outputs(app_root, app_nested) == []
+    assert check_getatt_outputs(postgres_root, postgres_nested) == []
     # The wiring is real: the roots read outputs of their children.
     used = [n for r in (foundation_root, app_root) for n in walk(r) if isinstance(n, dict) and "Fn::GetAtt" in n]
     assert len(used) >= 40
 
 
 def test_no_export_or_import(all_templates: dict[str, Template]) -> None:
-    assert len(all_templates) == 15
+    assert len(all_templates) == 19
     assert check_no_exports(all_templates) == []
 
 
@@ -300,13 +310,13 @@ def test_no_for_each(all_templates: dict[str, Template]) -> None:
 def test_template_sizes(templates_dir: Path) -> None:
     sizes = {path.stem: path.stat().st_size for path in templates_dir.glob("root-*.yaml")}
     sizes.update({path.stem: path.stat().st_size for path in (templates_dir / "nested").glob("*.yaml")})
-    assert len(sizes) == 15
+    assert len(sizes) == 19
     assert check_sizes(sizes) == []
 
 
 def test_template_urls_exist(foundation_root: Template, app_root: Template, templates_dir: Path) -> None:
-    assert len(nested_stack_resources(foundation_root)) == 9
-    assert len(nested_stack_resources(app_root)) == 4
+    assert len(nested_stack_resources(foundation_root)) == 6
+    assert len(nested_stack_resources(app_root)) == 5
     assert check_template_urls(foundation_root, templates_dir) == []
     assert check_template_urls(app_root, templates_dir) == []
 
@@ -317,8 +327,18 @@ def test_registry_matches_templates(
     assert check_registry(stacks, all_templates, templates_dir) == []
 
 
-def test_only_the_two_roots_exist(templates_dir: Path) -> None:
+def test_only_the_registered_roots_exist(templates_dir: Path) -> None:
     assert check_root_files([path.name for path in templates_dir.glob("root*.yaml")]) == []
+
+
+def test_history_is_kept_and_exists_only_in_dev(history_root: Template, stacks: dict[str, Any]) -> None:
+    # UpdateReplacePolicy has no RetainExceptOnCreate value.
+    policies = [(r["DeletionPolicy"], r["UpdateReplacePolicy"]) for r in history_root["Resources"].values()]
+    assert policies == [("RetainExceptOnCreate", "Retain")] * 3
+    assert {env: "history" in spec["rootStacks"] for env, spec in stacks["environments"].items()} == {
+        "dev": True,
+        "prod": False,
+    }
 
 
 def test_loader_expands_short_tags(cfn_load: Loader, fixtures_dir: Path) -> None:
@@ -437,13 +457,13 @@ def test_defect_registry_each_drift_on_a_copy(
 
 
 def test_defect_root_files() -> None:
-    assert check_root_files(["root.yaml", "root-app.yaml"]) == [
+    assert check_root_files(["root.yaml", "root-app.yaml", "root-history.yaml", "root-postgres.yaml"]) == [
         "root.yaml: unexpected root template",
         "root-foundation.yaml: root template missing",
     ]
-    assert check_root_files(["root-app.yaml", "root-foundation.yaml", "root-extra.yaml"]) == [
-        "root-extra.yaml: unexpected root template"
-    ]
+    assert check_root_files(
+        ["root-app.yaml", "root-foundation.yaml", "root-history.yaml", "root-postgres.yaml", "root-extra.yaml"]
+    ) == ["root-extra.yaml: unexpected root template"]
 
 
 def test_defect_loader_rejects_a_template_that_is_not_a_mapping(cfn_load: Loader, layout: Path) -> None:

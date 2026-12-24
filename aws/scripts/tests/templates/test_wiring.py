@@ -19,9 +19,16 @@ import pytest
 Template = dict[str, Any]
 Loader = Callable[[str | Path], Template]
 
-# Foundation outputs that only the deploy script reads: the app root does not declare them.
+# Outputs that the app root does not declare: read by the deploy script or by the postgres root.
 DEPLOY_SCRIPT_ONLY = frozenset(
-    {"MigrateTaskDefinitionArn", "NatSchedulerFunctionName", "DefaultSecurityGroupId", "RepositoryUriMigrate"}
+    {
+        "MigrateTaskDefinitionArn",
+        "NatSchedulerFunctionName",
+        "DefaultSecurityGroupId",
+        "RepositoryUriMigrate",
+        "RepositoryArnMigrate",
+        "DbSecurityGroupId",
+    }
 )
 
 # Type of the app root parameter fed by each foundation output (docs/architecture.md, values between the roots).
@@ -32,8 +39,6 @@ EXPECTED_TYPES = {
     "AlbSecurityGroupId": "AWS::EC2::SecurityGroup::Id",
     "SvcSecurityGroupId": "AWS::EC2::SecurityGroup::Id",
     "JobSecurityGroupId": "AWS::EC2::SecurityGroup::Id",
-    "DbPort": "Number",
-    "RedisPort": "Number",
 }
 SSM_STRING = "AWS::SSM::Parameter::Value<String>"
 
@@ -91,9 +96,9 @@ def render(value: Any, params: dict[str, Any]) -> str:
 def check_app_parameters(
     app_root: Template, stacks: dict[str, Any], parameter_files: dict[str, dict[str, Any]]
 ) -> list[str]:
-    """Every app parameter has a source; those fed by a foundation output carry the stated type."""
+    """Every app parameter has a source; those fed by a foundation or postgres output carry the stated type."""
     violations: list[str] = []
-    outputs = set(stacks["roots"]["foundation"]["outputs"])
+    outputs = {name for root in ("foundation", "postgres") for name in stacks["roots"].get(root, {}).get("outputs", [])}
     runtime = set(stacks["roots"]["app"]["runtimeParameters"])
     declared: Template = app_root.get("Parameters", {})
     in_files = {name for content in parameter_files.values() for name in content.get("Parameters", {})}
@@ -266,14 +271,50 @@ def check_name_limits(templates: dict[str, Template], parameter_files: dict[str,
 
 
 def test_app_parameters_match_the_foundation_outputs(
-    app_root: Template, stacks: dict[str, Any], parameter_files: dict[str, Any], foundation_root: Template
+    app_root: Template,
+    stacks: dict[str, Any],
+    parameter_files: dict[str, Any],
+    foundation_root: Template,
+    postgres_root: Template,
 ) -> None:
     assert check_app_parameters(app_root, stacks, parameter_files) == []
-    outputs = set(stacks["roots"]["foundation"]["outputs"])
-    # The registry list is the real output list of the foundation root (29 outputs, all String).
-    assert outputs == set(foundation_root["Outputs"])
-    assert len(outputs) == 29
-    assert len(outputs - DEPLOY_SCRIPT_ONLY) == 25
+    # The registry lists are the real output lists of the two roots that feed the others.
+    foundation, postgres = (set(stacks["roots"][name]["outputs"]) for name in ("foundation", "postgres"))
+    assert (foundation, postgres) == (set(foundation_root["Outputs"]), set(postgres_root["Outputs"]))
+    assert (len(foundation), len(postgres), len(foundation | postgres)) == (23, 7, 30)
+    assert len((foundation | postgres) - DEPLOY_SCRIPT_ONLY) == 24
+
+
+def test_history_table_has_the_settings_of_the_terraform_unit(history_root: Template) -> None:
+    table, key = (history_root["Resources"][name]["Properties"] for name in ("HistoryTable", "HistoryKey"))
+    assert (
+        table["TableName"]["Fn::Sub"],
+        table["BillingMode"],
+        [k["AttributeName"] for k in table["KeySchema"]],
+        table["PointInTimeRecoverySpecification"]["RecoveryPeriodInDays"],
+        table["DeletionProtectionEnabled"],
+        table["SSESpecification"]["KMSMasterKeyId"],
+        key["PendingWindowInDays"],
+    ) == (
+        "tb-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}",
+        "PAY_PER_REQUEST",
+        ["pk", "sk"],
+        35,
+        True,
+        {"Fn::GetAtt": ["HistoryKey", "Arn"]},
+        30,
+    )
+
+
+def test_no_parameter_with_an_empty_default_is_a_number(all_templates: dict[str, Template]) -> None:
+    empty = {
+        f"{name}.{key}": spec["Type"]
+        for name, template in all_templates.items()
+        for key, spec in template.get("Parameters", {}).items()
+        if spec.get("Default") == ""
+    }
+    assert {"root-app.DbPort", "root-app.RedisPort", "services.DbPort", "ingestion.DbPort"} <= set(empty)
+    assert "Number" not in empty.values()
 
 
 def test_certificate_parameter_is_ssm_typed(
@@ -293,27 +334,39 @@ def test_boundary_is_passed_to_every_child_with_roles(
     app_root: Template,
     foundation_nested: dict[str, Template],
     app_nested: dict[str, Template],
+    postgres_root: Template,
+    postgres_nested: dict[str, Template],
 ) -> None:
     assert check_boundary_wiring(foundation_root, foundation_nested) == []
     assert check_boundary_wiring(app_root, app_nested) == []
-    owners = [n for n, t in {**foundation_nested, **app_nested}.items() if "PermissionsBoundaryName" in t["Parameters"]]
-    assert sorted(owners) == ["cluster", "ingestion", "network", "rotation", "scheduler", "services"]
+    assert check_boundary_wiring(postgres_root, postgres_nested) == []
+    children = {**foundation_nested, **postgres_nested, **app_nested}
+    owners = [n for n, t in children.items() if "PermissionsBoundaryName" in t["Parameters"]]
+    assert sorted(owners) == ["ingestion", "migration", "network", "night-stop", "rotation", "scheduler", "services"]
 
 
-def test_children_are_declared_in_dependency_order(foundation_root: Template, app_root: Template) -> None:
+def test_children_are_declared_in_dependency_order(
+    foundation_root: Template, app_root: Template, postgres_root: Template
+) -> None:
     assert check_dependency_order(foundation_root) == []
     assert check_dependency_order(app_root) == []
+    assert check_dependency_order(postgres_root) == []
 
 
-def test_shared_parameters_agree_between_the_roots(foundation_root: Template, app_root: Template) -> None:
+def test_shared_parameters_agree_between_the_roots(
+    foundation_root: Template, app_root: Template, postgres_root: Template
+) -> None:
     assert check_shared_parameters(foundation_root, app_root) == []
+    assert check_shared_parameters(foundation_root, postgres_root) == []
+    assert check_shared_parameters(postgres_root, app_root) == []
     shared = set(foundation_root["Parameters"]) & set(app_root["Parameters"])
     assert {"EnvironmentType", "Context", "StrippedRegion", "PermissionsBoundaryName", "LogRetentionDays"} <= shared
 
 
-def test_list_parameters_are_joined(app_root: Template, foundation_root: Template) -> None:
+def test_list_parameters_are_joined(app_root: Template, foundation_root: Template, postgres_root: Template) -> None:
     assert check_list_parameters_joined(app_root) == []
     assert check_list_parameters_joined(foundation_root) == []
+    assert check_list_parameters_joined(postgres_root) == []
 
 
 def test_parameter_files_are_aligned_and_free_of_identifiers(parameter_files: dict[str, Any]) -> None:
@@ -347,7 +400,6 @@ def test_defect_app_parameters(cfn_load: Loader, wiring: Path) -> None:
     assert any(v.startswith("Phantom:") and "no foundation output" in v for v in violations)
     assert any(v.startswith("SvcSecurityGroupId:") and "AWS::EC2::SecurityGroup::Id" in v for v in violations)
     assert any(v.startswith("PrivateSubnetIds:") and "List<AWS::EC2::Subnet::Id>" in v for v in violations)
-    assert any(v.startswith("DbPort:") and "Number" in v for v in violations)
     assert any(v.startswith("VpcId:") and "parameter file key" in v for v in violations)
     assert any(v.startswith("Orphan:") and "does not declare" in v for v in violations)
     assert any(v.startswith("MigrateTaskDefinitionArn:") for v in violations)

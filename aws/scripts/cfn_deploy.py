@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
-"""Two-root deploy of one environment through reviewed change sets (design annex A3).
+"""Deploy of the root stacks of one environment through reviewed change sets (design annex A3).
 
 `deploy --env <env>` runs, in this order (mode `deploy`):
 
-1. parameters of the foundation root (`cfn_params`) and packaging (`cfn_package`);
-2. foundation change set (`IncludeNestedStacks`), integrity check of the nested templates, change set guard
+1. history root (only where the environment has it: dev): change set, checks and execution as below;
+2. parameters of the foundation root (`cfn_params`) and packaging (`cfn_package`);
+3. foundation change set (`IncludeNestedStacks`), integrity check of the nested templates, change set guard
    (`cfn_guard`) and execution; an empty change set is skipped (requirement 7.5);
-3. lock of the default security group of the VPC (deviation VPC-DEFAULT-SG-PIPELINE);
-4. read of the foundation outputs, masked before any other use (S1);
-5. NAT on (the scheduler function is invoked) and wait for the gateway and the private route;
-6. push of the images (`images.push`: commit SHA tag; migration tag = content hash, skipped when present);
-7. migration task: only the exit code and the stop reason are printed; a non-zero exit stops the deploy;
-8. app change set with the outputs as typed parameters (always created: an unchanged app yields an empty change
-   set, a changed output or image tag yields changes), guard, execution;
-9. prod only: termination protection and the stack policies of both roots and of the nested stacks listed in
-   `prodStackPolicies` (EdgeStack of the app root included), each read back.
+4. lock of the default security group of the VPC (deviation VPC-DEFAULT-SG-PIPELINE);
+5. read of the history and foundation outputs, masked before any other use (S1);
+6. NAT on (the scheduler function is invoked) and wait for the gateway and the private route;
+7. push of the images (`images.push`: commit SHA tag; migration tag = content hash, skipped when present);
+8. `DATA_STORE=postgres` only: postgres root change set (after the NAT, because creating the rotation schedule
+   invokes the function), then the migration task: only the exit code and the stop reason are printed; a non-zero
+   exit stops the deploy. With `dynamodb` the postgres stack is neither deployed nor deleted;
+9. app change set with the outputs of the chosen store as typed parameters (always created: an unchanged app
+   yields an empty change set, a changed output or image tag yields changes), guard, execution;
+10. dev only: every service below its desired count (stopped by the night schedules) is raised and awaited,
+    also after an empty app change set;
+11. prod only: termination protection and the stack policies of every root and of the nested stacks listed in
+    `prodStackPolicies` (EdgeStack of the app root included), each read back; postgres also right after step 8.
+
+One AWS session lasts one hour, so the workflow runs mode `deploy` in two calls with renewed credentials:
+`--half first` stops after step 8 and `--half last` runs from step 9, reading what it needs from the stack outputs.
+`--proof-outputs <folder>` (dev only) makes the last half write the files the proof of the deployment reads, in the
+shape of `terragrunt output -json`.
 
 `--review-only` and `--evidence` (dev only) stop after the change sets: each one is created, checked and deleted,
-nothing is executed, no NAT, image or migration step runs. If the foundation stack does not exist yet the app
-change set cannot be built, and the run says so. `--evidence` adds one count line per root (no identifiers).
+nothing is executed, no NAT, image or migration step runs. A change set that needs the outputs of a stack that
+does not exist yet cannot be built, and the run says so. `--evidence` adds one count line per root (no identifiers).
 
 `check-nested-policy --env dev` sets the prod stack policies on the dev nested stacks, reads them back and
 restores allow-all, so dev stays destroyable.
@@ -49,10 +59,9 @@ from botocore.exceptions import BotoCoreError, ClientError
 import cfn_guard
 import cfn_package
 import images
-from cfn_params import Assembly, assemble
+from cfn_params import Assembly, assemble, data_store
 from iac_common import (
     AWS_ROOT,
-    ROOTS,
     ClientFactory,
     Emit,
     Runner,
@@ -69,6 +78,7 @@ from iac_common import (
     read_registry,
     redact,
     require_environment,
+    root_names,
     root_stack_name,
 )
 from mask import Masker
@@ -77,6 +87,8 @@ CAPABILITIES = ["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM", "CAPABILITY_AUTO_EXPAN
 OK_TO_DEPLOY = frozenset({"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"})
 EMPTY_CHANGE_SET_REASONS = ("didn't contain changes", "No updates are to be performed")
 MODES = ("deploy", "review-only", "evidence")
+HALVES = ("first", "last")
+SERVICE_SUFFIXES = ("Add", "Sub", "Mul", "Div", "History")  # of the logical ids in the services stack
 POLL_SECONDS = 15
 MAX_POLLS = 240  # 60 minutes
 REASON_LIMIT = 300
@@ -84,6 +96,10 @@ NAT_POLL_SECONDS = 10
 NAT_MAX_POLLS = 60
 TASK_POLL_SECONDS = 10
 TASK_MAX_POLLS = 120  # 20 minutes, the timeout of the migration step
+SERVICE_POLL_SECONDS = 20
+SERVICE_MAX_POLLS = 30  # 10 minutes
+# The count of the services when the app stack has no ServiceDesiredCount parameter.
+DEFAULT_SERVICE_COUNT = 1
 STOP_REASON_LIMIT = 200
 ROOT_POLICY_KEY = "root"
 STACK_TYPE = "AWS::CloudFormation::Stack"
@@ -176,6 +192,8 @@ def _prepare_stack(cfn: Any, root: _Root, sleep: Sleep, emit: Emit, review: bool
     if status in OK_TO_DEPLOY:
         return "UPDATE"
     if status == "ROLLBACK_COMPLETE":
+        # Safe for history too: only a failed creation ends here, and RetainExceptOnCreate deleted what it made
+        # (a resource that could not be deleted leaves ROLLBACK_FAILED, which is refused below).
         if review:
             raise ScriptError(
                 f"the {root.kind} stack is in ROLLBACK_COMPLETE; a review deletes nothing: run the deploy"
@@ -365,6 +383,7 @@ def _review_and_execute(
             packaged_template=packaged_template,
             change_set_type=kind,
             bucket=bucket or None,
+            absent=cfn_package.excluded_nested(read_registry(services.aws_root), root.kind, root.env),
         )
     except GuardRefusalError:
         raise
@@ -619,6 +638,72 @@ def after_foundation(
     run_migration(factory("ecs", region), outputs, run_id, sleep, masker, print_line)
 
 
+def _desired_count(cfn: Any, app: _Root) -> int:
+    """The number of tasks of each service: the ServiceDesiredCount parameter of the deployed app stack."""
+    try:
+        parameters = cfn.describe_stacks(StackName=app.stack_name)["Stacks"][0].get("Parameters", [])
+    except (ClientError, BotoCoreError) as exc:
+        raise ScriptError(f"cannot read the app stack parameters: {aws_error(exc)}") from exc
+    values = {str(item["ParameterKey"]): str(item["ParameterValue"]) for item in parameters}
+    return int(values.get("ServiceDesiredCount", DEFAULT_SERVICE_COUNT))
+
+
+def _describe_services(ecs: Any, cluster: str, arns: Sequence[str]) -> list[dict[str, Any]]:
+    services: list[dict[str, Any]] = []
+    for start in range(0, len(arns), 10):  # the DescribeServices limit
+        services += ecs.describe_services(cluster=cluster, services=list(arns[start : start + 10]))["services"]
+    return services
+
+
+def wake_services(ecs: Any, cluster: str, count: int, sleep: Sleep, masker: Masker) -> int:
+    """Raise every service of the cluster that is below `count`, wait until each is stable and return how many."""
+    try:
+        arns = [str(arn) for arn in ecs.list_services(cluster=cluster, maxResults=100)["serviceArns"]]
+        masker.mask_many(arns, always=True)
+        low = [str(s["serviceArn"]) for s in _describe_services(ecs, cluster, arns) if s["desiredCount"] < count]
+        for arn in low:
+            ecs.update_service(cluster=cluster, service=arn, desiredCount=count)
+        if not low:
+            return 0
+        for _ in range(SERVICE_MAX_POLLS):
+            if all(
+                s["runningCount"] == s["desiredCount"] and len(s["deployments"]) == 1
+                for s in _describe_services(ecs, cluster, low)
+            ):
+                return len(low)
+            sleep(SERVICE_POLL_SECONDS)
+    except (ClientError, BotoCoreError) as exc:
+        raise ScriptError(f"cannot wake the services: {aws_error(exc)}") from exc
+    raise ScriptError("timed out waiting for the services to become stable")
+
+
+def write_proof_inputs(cfn: Any, app: _Root, outputs: Mapping[str, str], folder: Path, masker: Masker) -> None:
+    """Write what the proof of the deployment reads: the cluster, the bucket and what the app stack now declares."""
+    nested = _resource_ids(cfn, app.stack_name, ("ServicesStack", "IngestionStack"), masker)
+
+    def by_service(logical: str, resource_type: str) -> dict[str, str]:
+        wanted = [f"{logical}{suffix}" for suffix in SERVICE_SUFFIXES]
+        found = _resource_ids(cfn, nested["ServicesStack"], wanted, masker, resource_type)
+        return {suffix.lower(): found[f"{logical}{suffix}"] for suffix in SERVICE_SUFFIXES}
+
+    ingest = _resource_ids(cfn, nested["IngestionStack"], ("TaskDefinition",), masker, "AWS::ECS::TaskDefinition")[
+        "TaskDefinition"
+    ]
+    units: dict[str, dict[str, object]] = {
+        "cluster": {"cluster_arn": outputs["ClusterArn"]},
+        "storage": {"ingest_bucket_name": outputs["IngestBucketName"]},
+        "services": {
+            "service_names": by_service("Service", "AWS::ECS::Service"),
+            "task_definition_arns": by_service("TaskDefinition", "AWS::ECS::TaskDefinition"),
+        },
+        "ingestion": {"task_definition_arn": ingest},
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    for unit, values in units.items():
+        content = {name: {"value": value} for name, value in values.items()}
+        (folder / f"{unit}.json").write_text(json.dumps(content), encoding="utf-8")
+
+
 # --------------------------------------------------------------------------------------------------
 # Stack policies (prod) and their dev rehearsal
 # --------------------------------------------------------------------------------------------------
@@ -657,26 +742,29 @@ def _apply_policy(cfn: Any, stack: str, policy: str, label: str) -> None:
         raise ScriptError(f"the stack policy of {label} read back differs from the versioned one")
 
 
-def _nested_stack_ids(cfn: Any, root: str, logical_ids: Sequence[str], masker: Masker) -> dict[str, str]:
-    """Physical stack ids of the nested stacks, by logical id, masked; a missing one fails."""
+def _resource_ids(
+    cfn: Any, stack: str, logical_ids: Sequence[str], masker: Masker, resource_type: str = STACK_TYPE
+) -> dict[str, str]:
+    """Physical ids of the resources of one type in a stack (nested stacks by default), masked; a missing one fails."""
     found: dict[str, str] = {}
     token: str | None = None
     try:
         while True:
-            page = cfn.list_stack_resources(StackName=root, **({"NextToken": token} if token else {}))
+            page = cfn.list_stack_resources(StackName=stack, **({"NextToken": token} if token else {}))
             for item in page.get("StackResourceSummaries", []):
-                if item.get("ResourceType") == STACK_TYPE and item.get("LogicalResourceId") in logical_ids:
+                if item.get("ResourceType") == resource_type and item.get("LogicalResourceId") in logical_ids:
                     found[str(item["LogicalResourceId"])] = str(item["PhysicalResourceId"])
             token = page.get("NextToken")
             if not token:
                 break
     except (ClientError, BotoCoreError) as exc:
-        raise ScriptError(f"cannot list the nested stacks: {aws_error(exc)}") from exc
+        raise ScriptError(f"cannot list the stack resources: {aws_error(exc)}") from exc
     for value in found.values():
         masker.mask(value, always=True)
     missing = [logical for logical in logical_ids if logical not in found]
     if missing:
-        raise ScriptError(f"nested stack not found in the root stack: {', '.join(missing)}")
+        what = "nested stack not found in the root stack" if resource_type == STACK_TYPE else "resource not found"
+        raise ScriptError(f"{what}: {', '.join(missing)}")
     return found
 
 
@@ -693,7 +781,7 @@ def harden_prod(cfn: Any, root: _Root, registry: Mapping[str, Any], aws_root: Pa
         raise ScriptError(f"cannot protect the {root.kind} stack: {aws_error(exc)}") from exc
     _apply_policy(cfn, root.stack_name, policies[ROOT_POLICY_KEY], f"the {root.kind} root stack")
     nested = [logical for logical in files if logical != ROOT_POLICY_KEY]
-    ids = _nested_stack_ids(cfn, root.stack_name, nested, masker)
+    ids = _resource_ids(cfn, root.stack_name, nested, masker)
     for logical in nested:
         _apply_policy(cfn, ids[logical], policies[logical], logical)
     return [
@@ -710,7 +798,7 @@ def check_nested_policy(
     masker: Masker | None = None,
     aws_root: Path = AWS_ROOT,
 ) -> list[str]:
-    """Dev rehearsal of the prod nested policies of both roots: set them, read them back, restore allow-all.
+    """Dev rehearsal of the prod nested policies of every root: set them, read them back, restore allow-all.
 
     The only write is SetStackPolicy on the dev nested stacks; allow-all is restored even when a policy is
     refused or differs, so dev stays destroyable.
@@ -722,14 +810,14 @@ def check_nested_policy(
     lines: list[str] = []
     failure: ScriptError | None = None
     targets: list[tuple[str, str, str]] = []  # (label, stack id, policy)
-    for kind in ROOTS:
+    for kind in root_names(environment_entry(registry, "prod")):  # the roots that have a policy
         root = _root(registry, env, kind)
         files = _policy_map(registry, kind)
         nested = [logical for logical in files if logical != ROOT_POLICY_KEY]
         cfn = factory("cloudformation", root.region)
         if stack_status(cfn, root.stack_name) is None:
             raise ScriptError(f"the {kind} stack not found: deploy dev first")
-        ids = _nested_stack_ids(cfn, root.stack_name, nested, hide)
+        ids = _resource_ids(cfn, root.stack_name, nested, hide)
         targets += [(logical, ids[logical], _read_policy(aws_root, files[logical])) for logical in nested]
     cfn = factory("cloudformation", str(environment_entry(registry, env)["region"]))
     for label, stack_id, policy in targets:
@@ -765,37 +853,82 @@ def _default_security_group_name(parameters: Mapping[str, str], env: str) -> str
     return f"sgp-{parameters['StrippedRegion']}-{parameters['Context']}-ecs-default-{env}"
 
 
-def _app_review(
+def _deploy_root(
+    env: str,
+    kind: str,
+    registry: Mapping[str, Any],
+    services: _Services,
+    summary: list[str],
+    *,
+    outputs: Mapping[str, str] | None = None,
+    review: bool = False,
+) -> tuple[Assembly, bool, Counter[str]]:
+    """Assemble the parameters of one root, then run its change set."""
+    assembly = assemble(
+        env,
+        kind,
+        environ=services.environ,
+        factory=services.factory,
+        masker=services.masker,
+        image_tag=services.environ.get("IMAGE_TAG", "").strip(),
+        migration_tag=images.migration_tag(services.aws_root),
+        outputs=outputs,
+        aws_root=services.aws_root,
+    )
+    summary.extend(assembly.summary)
+    executed, counts = _run_root(_root(registry, env, kind), assembly, services, summary, review=review)
+    return assembly, executed, counts
+
+
+def _stack_outputs(env: str, kind: str, registry: Mapping[str, Any], services: _Services) -> dict[str, str]:
+    """The masked outputs that the registry lists for one root stack."""
+    root = _root(registry, env, kind)
+    cfn = services.factory("cloudformation", root.region)
+    return read_outputs(cfn, root, registry["roots"][kind]["outputs"], services.masker)
+
+
+def _review_roots(
     env: str,
     registry: Mapping[str, Any],
     services: _Services,
     summary: list[str],
     *,
+    store: str,
     evidence: bool,
-) -> None:
-    """Review of the app change set from the current foundation outputs, or a statement that it cannot be built."""
-    foundation = _root(registry, env, "foundation")
-    cfn = services.factory("cloudformation", foundation.region)
-    if stack_status(cfn, foundation.stack_name) not in OK_TO_DEPLOY:
-        line = "app: the app change set cannot be built yet: the foundation stack does not exist"
-        services.emit(line)
-        summary.append(line)
-        return
-    outputs = read_outputs(cfn, foundation, registry["roots"]["foundation"]["outputs"], services.masker)
-    assembly = assemble(
-        env,
-        "app",
-        environ=services.environ,
-        factory=services.factory,
-        masker=services.masker,
-        image_tag=services.environ.get("IMAGE_TAG", "").strip(),
-        outputs=outputs,
-        aws_root=services.aws_root,
-    )
-    summary.extend(assembly.summary)
-    _, counts = _run_root(_root(registry, env, "app"), assembly, services, summary, review=True)
-    if evidence:
-        summary.append(_evidence_line("app", counts))
+) -> list[str]:
+    """Review every change set in deploy order and return the reviewed roots.
+
+    One that needs a stack that does not exist is named, not built.
+    """
+    roots = root_names(environment_entry(registry, env))
+    needs: dict[str, tuple[str, ...]] = {"postgres": ("foundation",), "app": ("foundation",)}
+    if "history" in roots:
+        needs["app"] = ("foundation", "history")
+    if store == "postgres":
+        needs["app"] = (*needs["app"], "postgres")
+    outputs: dict[str, str] = {}
+    read: set[str] = set()
+    reviewed: list[str] = []
+    for kind in roots:
+        if kind == "postgres" and store != "postgres":
+            continue
+        for needed in needs.get(kind, ()):
+            root = _root(registry, env, needed)
+            if needed in read:
+                continue
+            if stack_status(services.factory("cloudformation", root.region), root.stack_name) not in OK_TO_DEPLOY:
+                line = f"{kind}: the {kind} change set cannot be built yet: the {needed} stack does not exist"
+                services.emit(line)
+                summary.append(line)
+                break
+            outputs |= _stack_outputs(env, needed, registry, services)
+            read.add(needed)
+        else:
+            _, _, counts = _deploy_root(env, kind, registry, services, summary, outputs=outputs, review=True)
+            reviewed.append(kind)
+            if evidence:
+                summary.append(_evidence_line(kind, counts))
+    return reviewed
 
 
 def deploy(
@@ -812,6 +945,8 @@ def deploy(
     verifier: Verifier = cfn_package.verify_nested_integrity,
     masker: Masker | None = None,
     aws_root: Path = AWS_ROOT,
+    half: str | None = None,
+    proof_folder: Path | None = None,
 ) -> DeployResult:
     """Deploy one environment (or only review it); raises ScriptError on any refusal."""
     require_environment(env)
@@ -820,71 +955,108 @@ def deploy(
     review = mode != "deploy"
     if review and env != "dev":
         raise ScriptError(f"mode {mode} is only available for dev")
+    store = data_store(environ, env)
     hide = masker or Masker(emit)
     services = _Services(factory, runner, emit, sleep, hide, guard, packager, verifier, environ, aws_root)
     registry = read_registry(aws_root)
-    foundation, app = _root(registry, env, "foundation"), _root(registry, env, "app")
     result = DeployResult()
-    summary = result.summary
-
-    assembly = assemble(
-        env,
-        "foundation",
-        environ=environ,
-        factory=factory,
-        masker=hide,
-        migration_tag=images.migration_tag(aws_root),
-        aws_root=aws_root,
-    )
-    summary.extend(assembly.summary)
-    executed, counts = _run_root(foundation, assembly, services, summary, review=review)
-    result.executed["foundation"] = executed
     if review:
-        if mode == "evidence":
-            summary.append(_evidence_line("foundation", counts))
-        _app_review(env, registry, services, summary, evidence=mode == "evidence")
+        reviewed = _review_roots(env, registry, services, result.summary, store=store, evidence=mode == "evidence")
+        result.executed = dict.fromkeys(reviewed, False)
         result.stopped_after = "change sets"
         return result
 
-    cfn = factory("cloudformation", foundation.region)
-    outputs = read_outputs(cfn, foundation, registry["roots"]["foundation"]["outputs"], hide)
-    tags = assembly.tags
+    if half != "last":
+        _deploy_first_half(env, store, registry, services, result)
+    if half != "first":
+        _deploy_last_half(env, store, registry, services, result, proof_folder)
+    return result
+
+
+def _base_outputs(env: str, registry: Mapping[str, Any], services: _Services) -> dict[str, str]:
+    """The outputs of the history root (where it exists) and of the foundation root."""
+    roots = root_names(environment_entry(registry, env))
+    outputs = _stack_outputs(env, "history", registry, services) if "history" in roots else {}
+    return outputs | _stack_outputs(env, "foundation", registry, services)
+
+
+def _deploy_first_half(
+    env: str, store: str, registry: Mapping[str, Any], services: _Services, result: DeployResult
+) -> None:
+    """History, foundation, default security group, NAT, images and, with postgres, its root and the migration."""
+    entry = environment_entry(registry, env)
+    region = str(entry["region"])
+    factory, emit, sleep, hide = services.factory, services.emit, services.sleep, services.masker
+    summary = result.summary
+    if "history" in root_names(entry):
+        _, result.executed["history"], _ = _deploy_root(env, "history", registry, services, summary)
+    assembly, result.executed["foundation"], _ = _deploy_root(env, "foundation", registry, services, summary)
+    outputs = _base_outputs(env, registry, services)
     summary.append(
         lock_default_security_group(
-            factory("ec2", foundation.region),
+            factory("ec2", region),
             outputs["DefaultSecurityGroupId"],
             _default_security_group_name(assembly.parameters, env),
-            tags,
+            assembly.tags,
         )
     )
     emit(summary[-1])
-    nat_on(factory("lambda", foundation.region), factory("ec2", foundation.region), outputs, sleep, emit)
+    nat_on(factory("lambda", region), factory("ec2", region), outputs, sleep, emit)
     pushed = images.push(
-        env, outputs, environ=environ, factory=factory, runner=runner, masker=hide, emit=emit, aws_root=aws_root
+        env,
+        outputs,
+        environ=services.environ,
+        factory=factory,
+        runner=services.runner,
+        masker=hide,
+        emit=emit,
+        aws_root=services.aws_root,
     )
     summary.append(f"images pushed: {', '.join(pushed) if pushed else 'none (all tags present)'}")
-    run_id = environ.get("GITHUB_RUN_ID", "").strip() or "local"
-    run_migration(factory("ecs", foundation.region), outputs, run_id, sleep, hide, emit)
-    summary.append("migration task finished with exit code 0")
+    if store == "postgres":
+        _, result.executed["postgres"], _ = _deploy_root(env, "postgres", registry, services, summary, outputs=outputs)
+        outputs |= _stack_outputs(env, "postgres", registry, services)
+        if env == "prod":
+            # Before the migration and the app root: a failure there must not leave a new database unprotected.
+            cfn = factory("cloudformation", region)
+            summary.extend(harden_prod(cfn, _root(registry, env, "postgres"), registry, services.aws_root, hide))
+            emit(summary[-1])
+        run_id = services.environ.get("GITHUB_RUN_ID", "").strip() or "local"
+        run_migration(factory("ecs", region), outputs, run_id, sleep, hide, emit)
+        summary.append("migration task finished with exit code 0")
 
-    app_assembly = assemble(
-        env,
-        "app",
-        environ=environ,
-        factory=factory,
-        masker=hide,
-        image_tag=environ.get("IMAGE_TAG", "").strip(),
-        outputs=outputs,
-        aws_root=aws_root,
-    )
-    summary.extend(app_assembly.summary)
-    result.executed["app"], _ = _run_root(app, app_assembly, services, summary, review=False)
+
+def _deploy_last_half(
+    env: str,
+    store: str,
+    registry: Mapping[str, Any],
+    services: _Services,
+    result: DeployResult,
+    proof_folder: Path | None,
+) -> None:
+    """The app root, then the wake-up and the proof inputs (dev) or the protections (prod)."""
+    entry = environment_entry(registry, env)
+    roots, region = root_names(entry), str(entry["region"])
+    factory, emit, hide = services.factory, services.emit, services.masker
+    summary = result.summary
+    outputs = _base_outputs(env, registry, services)
+    if store == "postgres":
+        outputs |= _stack_outputs(env, "postgres", registry, services)
+    _, result.executed["app"], _ = _deploy_root(env, "app", registry, services, summary, outputs=outputs)
+    cfn = factory("cloudformation", region)
+    if env == "dev":
+        app = _root(registry, env, "app")
+        count = _desired_count(cfn, app)
+        woken = wake_services(factory("ecs", region), outputs["ClusterArn"], count, services.sleep, hide)
+        summary.append(f"services woken: {woken}")
+        emit(summary[-1])
+        if proof_folder:
+            write_proof_inputs(cfn, app, outputs, proof_folder, hide)
     if env == "prod":
-        for root in (foundation, app):
-            summary.extend(harden_prod(cfn, root, registry, aws_root, hide))
-        for line in summary[-2:]:
+        for kind in roots:
+            summary.extend(harden_prod(cfn, _root(registry, env, kind), registry, services.aws_root, hide))
+        for line in summary[-len(roots) :]:
             emit(line)
-    return result
 
 
 def main(
@@ -901,12 +1073,14 @@ def main(
 ) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    deploy_parser = commands.add_parser("deploy", help="deploy both root stacks of an environment")
+    deploy_parser = commands.add_parser("deploy", help="deploy the root stacks of an environment")
     deploy_parser.add_argument("--env", required=True)
     modes = deploy_parser.add_mutually_exclusive_group()
     modes.add_argument("--review-only", action="store_true", help="create, check and delete the change sets")
     modes.add_argument("--evidence", action="store_true", help="like --review-only, plus count lines for the record")
     modes.add_argument("--tf-outputs", type=Path, help="Terraform path: only NAT on, image push and migration")
+    deploy_parser.add_argument("--half", choices=HALVES, help="before or from the app root: one session each")
+    deploy_parser.add_argument("--proof-outputs", type=Path, help="dev: folder for the inputs of the proof")
     rehearsal = commands.add_parser(
         "check-nested-policy", help="dev rehearsal of the prod nested stack policies (restores allow-all)"
     )
@@ -940,6 +1114,8 @@ def main(
             verifier=verifier,
             masker=masker,
             aws_root=aws_root,
+            half=args.half,
+            proof_folder=args.proof_outputs,
         )
         append_lines(variables.get("GITHUB_STEP_SUMMARY"), [masker.scrub(line) for line in result.summary])
     except ScriptError as exc:

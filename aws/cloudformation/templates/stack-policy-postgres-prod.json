@@ -1,0 +1,21 @@
+{
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "Update:*",
+      "Principal": "*",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["Update:Replace", "Update:Delete"],
+      "Principal": "*",
+      "Resource": [
+        "LogicalResourceId/DatabaseStack",
+        "LogicalResourceId/RotationStack",
+        "LogicalResourceId/DbInstanceProd",
+        "LogicalResourceId/AppSecretProd"
+      ]
+    }
+  ]
+}

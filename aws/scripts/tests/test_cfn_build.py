@@ -9,7 +9,8 @@ import pytest
 
 import cfn_build
 from fakes import FakeRunner, Output, completed
-from iac_common import ScriptError
+from iac_common import ScriptError, environment_entry, read_registry, root_names, sam_config_env
+from support import add_store_roots
 
 
 @pytest.fixture
@@ -29,17 +30,28 @@ def runner_writing_templates() -> FakeRunner:
     return runner
 
 
-def test_both_roots_are_built_foundation_first(aws_tree: Path, environ: dict[str, str]) -> None:
+def test_every_root_of_the_environment_is_built_in_registry_order(aws_tree: Path, environ: dict[str, str]) -> None:
     runner = runner_writing_templates()
     out = Output()
     folders = cfn_build.build("dev", environ=environ, runner=runner, emit=out, aws_root=aws_tree)
-    assert [c[c.index("--config-env") + 1] for c in runner.commands] == ["dev", "dev-app"]
+    registry = read_registry(aws_tree)
+    roots = root_names(environment_entry(registry, "dev"))
+    assert [root for root in roots if root in ("foundation", "app")] == ["foundation", "app"]
+    assert [c[c.index("--config-env") + 1] for c in runner.commands] == [sam_config_env("dev", r) for r in roots]
     assert [c[c.index("--template-file") + 1].rsplit("/", 1)[1] for c in runner.commands] == [
-        "root-foundation.yaml",
-        "root-app.yaml",
+        Path(registry["roots"][root]["template"]).name for root in roots
     ]
     assert all((folder / "template.yaml").is_file() for folder in folders)
-    assert out.lines == ["Build ready for dev/foundation", "Build ready for dev/app"]
+    assert out.lines == [f"Build ready for dev/{root}" for root in roots]
+
+
+def test_the_roots_and_their_order_come_from_the_environment(aws_tree: Path, environ: dict[str, str]) -> None:
+    add_store_roots(aws_tree)
+    runner = runner_writing_templates()
+    for env in ("dev", "prod"):
+        cfn_build.build(env, environ=environ, runner=runner, emit=Output(), aws_root=aws_tree)
+    built = [c[c.index("--config-env") + 1] for c in runner.commands]
+    assert built == ["dev-history", "dev", "dev-postgres", "dev-app", "prod", "prod-postgres", "prod-app"]
 
 
 def test_one_root_can_be_built_alone(aws_tree: Path, environ: dict[str, str]) -> None:
@@ -53,7 +65,7 @@ def test_a_failing_build_shows_the_redacted_tail_and_fails(aws_tree: Path, envir
     runner.results = [completed(1, stderr="boom in arn:aws:s3:::secret-bucket and 123456789012")]
     out = Output()
     with pytest.raises(ScriptError, match=r"sam build of foundation failed \(exit 1\)"):
-        cfn_build.build("dev", environ=environ, runner=runner, emit=out, aws_root=aws_tree)
+        cfn_build.build("dev", roots=("foundation",), environ=environ, runner=runner, emit=out, aws_root=aws_tree)
     assert "secret-bucket" not in out.text
     assert "123456789012" not in out.text
 
@@ -67,7 +79,7 @@ def test_a_missing_nested_template_is_found_before_sam_runs(aws_tree: Path, envi
     (aws_tree / "cloudformation" / "templates" / "nested" / "network.yaml").unlink()
     runner = FakeRunner()
     with pytest.raises(ScriptError, match="NetworkStack"):
-        cfn_build.build("dev", environ=environ, runner=runner, emit=Output(), aws_root=aws_tree)
+        cfn_build.build("dev", roots=("foundation",), environ=environ, runner=runner, emit=Output(), aws_root=aws_tree)
     assert runner.commands == []
 
 
@@ -75,7 +87,7 @@ def test_a_missing_function_code_folder_is_found_before_sam_runs(aws_tree: Path,
     shutil.rmtree(aws_tree / "src" / "scheduler")
     runner = FakeRunner()
     with pytest.raises(ScriptError, match="code folder of SchedulerStack"):
-        cfn_build.build("dev", environ=environ, runner=runner, emit=Output(), aws_root=aws_tree)
+        cfn_build.build("dev", roots=("foundation",), environ=environ, runner=runner, emit=Output(), aws_root=aws_tree)
     assert runner.commands == []
 
 

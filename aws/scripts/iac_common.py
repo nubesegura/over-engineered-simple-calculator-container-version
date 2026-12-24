@@ -23,7 +23,6 @@ CLOUDFORMATION_ROOT = AWS_ROOT / "cloudformation"
 TEMPLATES_DIR = CLOUDFORMATION_ROOT / "templates"
 STACKS_FILE = TEMPLATES_DIR / "stacks.json"
 ENVIRONMENTS = ("dev", "prod")
-ROOTS = ("foundation", "app")
 
 # (service name, region) -> client. Tests pass a factory that returns fakes.
 ClientFactory = Callable[[str, str], Any]
@@ -131,17 +130,22 @@ def environment_entry(registry: Mapping[str, Any], env: str) -> dict[str, Any]:
     return entry
 
 
+def root_names(entry: Mapping[str, Any]) -> tuple[str, ...]:
+    """The roots of an environment entry, in deploy order (the order of its `rootStacks`)."""
+    return tuple(entry.get("rootStacks") or {})
+
+
 def root_stack_name(entry: Mapping[str, Any], root: str) -> str:
-    """The name of the root stack of `root` (foundation or app) in an environment entry."""
+    """The name of the root stack of `root` in an environment entry."""
     name = (entry.get("rootStacks") or {}).get(root)
-    if root not in ROOTS or not name:
+    if not name:
         raise ScriptError(f"root stack '{root}' is not in the stack registry")
     return str(name)
 
 
 def sam_config_env(env: str, root: str) -> str:
-    """The samconfig.toml section of a root: `<env>` for the foundation, `<env>-app` for the app."""
-    return env if root == "foundation" else f"{env}-app"
+    """The samconfig.toml section of a root: `<env>` for the foundation, `<env>-<root>` for the others."""
+    return env if root == "foundation" else f"{env}-{root}"
 
 
 def work_dir(environ: Mapping[str, str], env: str, root: str) -> Path:

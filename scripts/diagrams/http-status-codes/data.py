@@ -9,7 +9,7 @@ with a value read from the sources; it fails on an unknown marker, on a message 
 on a catalog row whose source text is gone, and on a node whose resources are not in the templates.
 
 Placeholders replaced by the page for the environment picked: <env>, <alb5xx>, <t5xx>, <retention>, <waf>,
-<app-root>, <foundation-root>.
+<app-root>, <foundation-root>, <postgres-root>.
 
 Rows marked aws=True describe a behavior of the Application Load Balancer that the repository does not write down;
 they come from the Elastic Load Balancing documentation named in `docs` and are labelled on the page.
@@ -284,7 +284,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "elasticache-for-redis",
         "title": "Redis cache",
         "sub": "TLS, fail-open",
-        "detail": "[[redis_name]] (cache.yaml). Results for [[cache_ttl]] s per operation and operands. Every call has a [[redis_timeout_ms]] ms timeout and any error is only a warning: the cache never decides a status code. With the DynamoDB store (Terraform, dev) there is no Redis: X-Cache is BYPASS.",
+        "detail": "[[redis_name]] (cache.yaml). Results for [[cache_ttl]] s per operation and operands. Every call has a [[redis_timeout_ms]] ms timeout and any error is only a warning: the cache never decides a status code. With the DynamoDB store (dev only) there is no Redis: X-Cache is BYPASS.",
         "res": ("nested/cache.yaml", ["ReplicationGroup"]),
     },
     "rds": {
@@ -295,7 +295,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "rds",
         "title": "PostgreSQL",
         "sub": "RDS, TLS 5432",
-        "detail": "[[rds_name]] (database.yaml). Every calculation is inserted before the answer; history reads it. A pooled connection is awaited at most [[pool_timeout]] s; a new one gives up after [[db_connect_timeout]] s. With DATA_STORE=dynamodb (Terraform, dev) a DynamoDB table replaces it, with no app secret.",
+        "detail": "[[rds_name]] (database.yaml). Every calculation is inserted before the answer; history reads it. A pooled connection is awaited at most [[pool_timeout]] s; a new one gives up after [[db_connect_timeout]] s. With DATA_STORE=dynamodb (dev only) a DynamoDB table replaces it, with no app secret.",
         "res": ("nested/database.yaml", ["DbInstanceDev", "DbInstanceProd"]),
     },
     "sm": {
@@ -1122,7 +1122,10 @@ CODES: list[dict[str, Any]] = [
         "aws": True,
         "docs": ["troubleshoot", "health"],
         "src": [
-            ("aws/cloudformation/templates/nested/services.yaml", "DesiredCount: 1"),
+            (
+                "aws/cloudformation/templates/nested/services.yaml",
+                "DesiredCount: !Ref ServiceDesiredCount",
+            ),
             ("aws/cloudformation/templates/nested/alarms.yaml", "MetricName: HealthyHostCount"),
         ],
     },
@@ -2026,7 +2029,7 @@ SCENES: list[dict[str, Any]] = [
             "rds",
             "sm",
         ],
-        "desc": "Which CloudFormation stack deploys each component that answers or records a status code. Unit: one nested stack of the two root stacks <foundation-root> and <app-root>.",
+        "desc": "Which CloudFormation stack deploys each component that answers or records a status code. Unit: one nested stack of the root stacks <foundation-root>, <postgres-root> and <app-root>.",
         "steps": [
             {
                 "title": "EdgeStack (in <app-root>)",
@@ -2049,7 +2052,7 @@ SCENES: list[dict[str, Any]] = [
                 "stack": "SecurityStack",
             },
             {
-                "title": "CacheStack, DatabaseStack, RotationStack (in <foundation-root>)",
+                "title": "CacheStack, DatabaseStack, RotationStack (in <postgres-root>)",
                 "text": "Redis (never decides a code), PostgreSQL (its failure is the usual 500) and the app secret read by new database connections.",
                 "stack": ["CacheStack", "DatabaseStack", "RotationStack"],
             },
@@ -2060,7 +2063,7 @@ SCENES: list[dict[str, Any]] = [
             },
             {
                 "title": "The whole set",
-                "text": "The foundation root is deployed first, then the app root. To list what was deployed: aws cloudformation list-stack-resources --stack-name <app-root>, then the same for each nested stack it shows.",
+                "text": "The foundation root is deployed first, then the postgres root, then the app root. To list what was deployed: aws cloudformation list-stack-resources --stack-name <app-root>, then the same for each nested stack it shows.",
                 "stack": "all",
             },
         ],

@@ -31,9 +31,9 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 CFN = REPO / "aws" / "cloudformation"
 PAGE = REPO / "docs" / "architecture-scenarios.html"
-AS_OF = "2026-12-17"
+AS_OF = "2026-12-24"
 SOURCES = (
-    "aws/cloudformation/templates (stacks.json, root and nested templates), aws/cloudformation/parameters, "
+    "docs/adr/0011 and 0012, aws/cloudformation/templates (stacks.json, root and nested templates), aws/cloudformation/parameters, "
     "aws/src (backend, scheduler, rotation), aws/scripts (cfn_deploy.py, cfn_destroy.py, front_checks.py, "
     "smoke_test.py, images.py), .github/workflows/deploy*.yml and destroy-dev.yml"
 )
@@ -72,6 +72,7 @@ ICON_BY_TYPE = {
     "AWS::IAM::Role": "iam-role",
     "AWS::IAM::RolePolicy": "iam-role",
     "AWS::IAM::InstanceProfile": "iam-role",
+    "AWS::DynamoDB::Table": "dynamodb-table",
     "AWS::KMS::Key": "kms",
     "AWS::KMS::Alias": "kms",
     "AWS::SNS::Topic": "sns-topic",
@@ -79,6 +80,7 @@ ICON_BY_TYPE = {
     "AWS::SNS::Subscription": "sns-email-notification",
     "AWS::Logs::LogGroup": "cw-logs",
     "AWS::CloudWatch::Alarm": "cw-alarm",
+    "AWS::CloudWatch::AlarmMuteRule": "cw-alarm",
     "AWS::RDS::DBInstance": "rds",
     "AWS::RDS::DBSubnetGroup": "rds",
     "AWS::RDS::DBParameterGroup": "rds",
@@ -151,6 +153,7 @@ NAME_KEYS = (
     "LogGroupName",
     "FunctionName",
     "TopicName",
+    "TableName",
     "AliasName",
     "DBInstanceIdentifier",
     "DBProxyName",
@@ -192,7 +195,7 @@ def load_template(path: Path) -> dict[str, Any]:
 def read_templates(
     repo: Path,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
-    """Nested stacks in deploy order (both roots), parsed templates per unit and root, and the naming values.
+    """Nested stacks in deploy order (every root), parsed templates per unit and root, and the naming values.
 
     Each entry: unit, logical id, root, template (path from the repository root), sam. The templates dict holds
     every nested template by unit and every root template by root name.
@@ -302,7 +305,7 @@ def _stack_edge(
         y = STACK_ROWS[1] + 62 + 4 * lane
         ed.update(fromSide="b", toSide="b", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
     elif srow < trow:
-        y = STACK_ROWS[0] + 66 + 8 * lane
+        y = STACK_ROWS[0] + 66 + 14 * lane
         ed.update(fromSide="b", toSide="t", fromAt=f_at, toAt=t_at, via=[[sx, y], [tx, y]])
     else:
         err.append("a stack link goes upwards; reorder the slots in stacks.py")
@@ -320,12 +323,14 @@ def build_stacks(
     values: dict[str, str],
     err: list[str],
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Nodes, edges and scenes of the two Stacks tabs, and the STACKS table."""
+    """Nodes, edges and scenes of the Stacks tabs, and the STACKS table."""
     units = [e["unit"] for e in entries]
     if set(units) != set(UNITS):
         err.append(f"stacks.py UNITS differ from stacks.json: {sorted(set(units) ^ set(UNITS))}")
         return {}, {}, [], []
-    if set(ROOTS) != {e["root"] for e in entries}:
+    # A root without nested stacks (history) declares its resources in ROOTS.
+    nested_roots = {e["root"] for e in entries}
+    if {r for r, spec in ROOTS.items() if "resources" not in spec} != nested_roots:
         err.append("stacks.py ROOTS differ from the roots of stacks.json")
         return {}, {}, [], []
     nodes: dict[str, Any] = {}
@@ -359,6 +364,34 @@ def build_stacks(
                 "detail": f"{stack}-{e['logical']}-<suffix> (nested stack {e['logical']}, name made by CloudFormation)\n{UNITS[u]['desc']}\nTemplate: {e['template']}.",
                 "scene": sid,
             }
+        own: dict[str, Any] = templates[root].get("Resources", {}) if "resources" in spec else {}
+        if own and set(spec["resources"]) != set(own):
+            err.append(f"stacks.py ROOTS[{root}] resources differ from {sorted(own)}")
+            continue
+        for logical, (pos, title) in spec.get("resources", {}).items():
+            order.append(logical)
+            nodes[f"s_{logical}"] = {
+                **_slot(pos),
+                "kind": "ops",
+                "icon": ICON_BY_TYPE[own[logical]["Type"]],
+                "title": title,
+                "sub": "resource",
+                "detail": f"{logical} of {stack} ({own[logical]['Type']}).",
+                "scene": sid,
+            }
+            refs = json.dumps(own[logical].get("Properties", {}))
+            deps[logical] = [o for o in own if o != logical and f'"{o}"' in refs]
+            for k, d in enumerate(deps[logical]):
+                edges[f"s_{d}__{logical}"] = {
+                    "from": f"s_{d}",
+                    "to": f"s_{logical}",
+                    "kind": "event",
+                    "scene": sid,
+                    "state": "off",
+                    **_stack_edge(
+                        nodes[f"s_{d}"], nodes[f"s_{logical}"], k, len(deps[logical]), 0, err
+                    ),
+                }
         lanes: dict[str, int] = {}
         for e in mine:
             u = e["unit"]
@@ -389,7 +422,7 @@ def build_stacks(
                 "kind": "client",
                 "icon": "cfn-stack",
                 "title": "outputs",
-                "sub": "foundation",
+                "sub": spec.get("input_sub", "foundation"),
                 "detail": spec["input"],
                 "scene": sid,
             }
@@ -418,7 +451,9 @@ def build_stacks(
                 mine_e = extra + mine_e
             if mine_e:
                 names = "; ".join(
-                    f"{u} reads outputs of {', '.join(deps[u])}" for u in group if deps[u]
+                    f"{u} {'refers to' if own else 'reads outputs of'} {', '.join(deps[u])}"
+                    for u in group
+                    if deps[u]
                 )
                 if names:
                     delta["text"] += f" Inputs: {names}."
@@ -475,6 +510,20 @@ def build_stacks(
                 "resources": rows,
             }
         )
+        for logical, body in (templates[root]["Resources"] if "resources" in spec else {}).items():
+            rtype = body["Type"]
+            row = {
+                "group": GROUP_BY_SERVICE.get(rtype.split("::")[1], rtype.split("::")[1]),
+                "icon": ICON_BY_TYPE[rtype],
+                "logical": logical,
+                "type": rtype,
+                "desc": RESOURCES[root][logical][0],
+                "node": f"s_{logical}",
+            }
+            name = resource_name(body.get("Properties", {}) or {}, values[f"stack:{root}"], values)
+            if name:
+                row["name"] = name
+            rows.append(row)
         for e in entries:
             if e["root"] != root:
                 continue
@@ -683,7 +732,7 @@ def render(repo: Path) -> tuple[bytes, list[str], str]:
     meta = {
         "title": "Calculator, ECS version: scenarios",
         "subtitle": (
-            "How a request, a CSV file, the nightly NAT schedule and a release travel through what is built today. "
+            "The CloudFormation definition (never deployed): a request, a CSV file, the two data stores, the night schedules and a release. dev runs the same resources with Terraform and DynamoDB. "
             "GitHub has no official AWS icon: a generic AWS icon is used and named in its box."
         ),
         "asOf": AS_OF,

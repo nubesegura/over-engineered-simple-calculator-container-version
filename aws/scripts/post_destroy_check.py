@@ -7,8 +7,9 @@
 2. Every other resource the Resource Groups Tagging API lists with the `repo-name` (and `env-type`) tags. A
    listed resource that is gone or a tombstone (INACTIVE or stopped ECS items, deleted EC2 resources) does not count;
    KMS keys and secrets pending deletion are labelled, not counted.
-3. Two resources stay on purpose and are labelled: the history table and its key. A table whose key is not enabled
-   cannot be read any more, so it counts as a leftover.
+3. The history resources stay on purpose and are labelled while healthy: the table, its key and, on the
+   CloudFormation path, their stack. A table whose key is not enabled cannot be read any more, so it counts as a
+   leftover.
 
 The baseline log bucket is never read or changed (no S3 call), the output holds no account id, ARN, or secret,
 and `IAC_TOOL` is not read. Only list and describe calls are made.
@@ -42,6 +43,9 @@ from iac_common import (
 LIVE_NAT_STATES = ["pending", "available", "deleting"]
 DIRECT_KINDS = ("natgateway", "elastic-ip")  # looked up directly, so the tagging pass skips them
 MAX_LISTED = 60
+HEALTHY_STACK_STATES = frozenset(
+    {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE", "IMPORT_ROLLBACK_COMPLETE"}
+)
 ABSENT_CODES = frozenset({"NotFoundException", "ResourceNotFoundException", "ClusterNotFoundException"})
 ECS_TOMBSTONES = frozenset({"INACTIVE", "DELETE_IN_PROGRESS"})
 # EC2 resource type of an ARN -> (describe call, key of its answer, id filter). The tagging index keeps deleted
@@ -124,6 +128,12 @@ def _classify(arn: str, factory: ClientFactory, region: str, name: str, env: str
             key = table.get("SSEDescription", {}).get("KMSMasterKeyArn", "")
             state = factory("kms", region).describe_key(KeyId=key)["KeyMetadata"]["KeyState"] if key else ""
             return "kept" if state == "Enabled" else "left"
+        history_stack = f"stack/stk-{region.replace('-', '')}-oecalc-ecs-history-{env}/"
+        if service == "cloudformation" and resource.startswith(history_stack):
+            status = factory("cloudformation", region).describe_stacks(StackName=arn)["Stacks"][0]["StackStatus"]
+            if status == "DELETE_COMPLETE":
+                return "stale"
+            return "kept" if status in HEALTHY_STACK_STATES else "left"
         if service == "secretsmanager":
             return (
                 "expected"

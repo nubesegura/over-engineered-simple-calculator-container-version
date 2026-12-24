@@ -1,9 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   App root stack of the calculator container backend: edge (load balancer and JWT rules), five Fargate
-  services, CSV ingestion and alarms as nested stacks. It consumes the foundation root outputs as typed
-  parameters read by the deploy script (no exports, no cross-stack references) and changes with every
-  application deploy.
+  services, CSV ingestion and alarms as nested stacks, plus the night stop of the services in dev. It
+  consumes the foundation root outputs as typed parameters read by the deploy script (no exports, no
+  cross-stack references) and changes with every application deploy.
 
 # TemplateURL holds local paths on purpose: sam package uploads the children and rewrites them.
 Metadata:
@@ -79,17 +79,31 @@ Parameters:
     Type: Number
     Description: Target 5XX responses in 5 minutes above which the alarm is raised
 
-  AlarmDbFreeStorageBytes:
+  ServiceDesiredCount:
     Type: Number
-    Description: Free database storage in bytes below which the alarm is raised
+    Description: Tasks of each service (also what the dev start schedules bring back)
+    MinValue: 1
 
-  AlarmDbConnections:
-    Type: Number
-    Description: Database connections above which the alarm is raised
+  ServicesStopSchedule:
+    Type: String
+    Description: Cron expression that sets every service to 0 tasks (night stop, dev only)
 
-  AlarmDbCpuPercent:
-    Type: Number
-    Description: Average database CPU percent that raises the alarm
+  ServicesStartSchedule:
+    Type: String
+    Description: Cron expression that sets every service back to ServiceDesiredCount (night stop, dev only)
+
+  NatTimeZone:
+    Type: String
+    Description: Time zone of the night schedules and of the mute rule
+    AllowedPattern: ^[A-Za-z_]+/[A-Za-z_]+$
+
+  AlarmMuteSchedule:
+    Type: String
+    Description: Cron expression (five fields) that starts the night mute of the alarm actions (dev only)
+
+  AlarmMuteDuration:
+    Type: String
+    Description: Length of the night mute, ISO 8601 (dev only)
 
   # The value is also in the Tags object of the parameter file (repo-name).
   TagRepoName:
@@ -190,33 +204,58 @@ Parameters:
     Type: String
     Description: Foundation output RepositoryUriIngest
 
+  DataStore:
+    Type: String
+    Description: Data store of the services; postgres (database and cache) or dynamodb (history table, dev only)
+    AllowedValues: [postgres, dynamodb]
+    Default: postgres
+
+  HistoryTableName:
+    Type: String
+    Description: Name of the history table (dev, both data stores)
+    Default: ""
+
+  HistoryTableArn:
+    Type: String
+    Description: ARN of the history table; empty with the postgres data store
+    Default: ""
+
+  HistoryKmsKeyArn:
+    Type: String
+    Description: ARN of the key of the history table; empty with the postgres data store
+    Default: ""
+
   DbEndpointAddress:
     Type: String
-    Description: Foundation output DbEndpointAddress
+    Default: ""
+    Description: Output DbEndpointAddress of the postgres root
 
   DbPort:
-    Type: Number
-    Description: Foundation output DbPort
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[0-9]+$
+    Description: Output DbPort of the postgres root
 
   DbName:
     Type: String
-    Description: Foundation output DbName
-
-  DbInstanceIdentifier:
-    Type: String
-    Description: Foundation output DbInstanceIdentifier
+    Default: ""
+    Description: Output DbName of the postgres root
 
   AppSecretArn:
     Type: String
-    Description: Foundation output AppSecretArn
+    Default: ""
+    Description: Output AppSecretArn of the postgres root
 
   RedisEndpointAddress:
     Type: String
-    Description: Foundation output RedisEndpointAddress
+    Default: ""
+    Description: Output RedisEndpointAddress of the postgres root
 
   RedisPort:
-    Type: Number
-    Description: Foundation output RedisPort
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[0-9]+$
+    Description: Output RedisPort of the postgres root
 
   IngestBucketName:
     Type: String
@@ -225,6 +264,9 @@ Parameters:
   IngestBucketArn:
     Type: String
     Description: Foundation output IngestBucketArn
+
+Conditions:
+  IsDev: !Equals [!Ref EnvironmentType, dev]
 
 Rules:
   ProdInvariants:
@@ -236,6 +278,8 @@ Rules:
         AssertDescription: Prod requires AlbDeletionProtection true
       - Assert: !Contains [["90", "120", "150", "180", "365", "400", "545", "731", "1096", "1827", "2192", "2557", "2922", "3288", "3653"], !Ref LogRetentionDays]
         AssertDescription: Prod requires LogRetentionDays of at least 90
+      - Assert: !Equals [!Ref DataStore, postgres]
+        AssertDescription: Prod requires DataStore postgres
 
   DevInvariants:
     RuleCondition: !Equals [!Ref EnvironmentType, dev]
@@ -244,6 +288,34 @@ Rules:
         AssertDescription: Dev requires AlbDeletionProtection false so the environment can be destroyed
       - Assert: !Equals [!Ref WebAclArn, ""]
         AssertDescription: Dev has no web ACL association
+      - Assert: !Not [!Equals [!Ref HistoryTableName, ""]]
+        AssertDescription: Dev requires HistoryTableName (throttle alarms, both data stores)
+
+  PostgresInputs:
+    RuleCondition: !Equals [!Ref DataStore, postgres]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AppSecretArn, ""]]
+        AssertDescription: The postgres data store requires AppSecretArn
+      - Assert: !Not [!Equals [!Ref DbEndpointAddress, ""]]
+        AssertDescription: The postgres data store requires DbEndpointAddress
+      - Assert: !Not [!Equals [!Ref DbPort, ""]]
+        AssertDescription: The postgres data store requires DbPort
+      - Assert: !Not [!Equals [!Ref DbName, ""]]
+        AssertDescription: The postgres data store requires DbName
+      - Assert: !Not [!Equals [!Ref RedisEndpointAddress, ""]]
+        AssertDescription: The postgres data store requires RedisEndpointAddress
+      - Assert: !Not [!Equals [!Ref RedisPort, ""]]
+        AssertDescription: The postgres data store requires RedisPort
+
+  DynamoDbInputs:
+    RuleCondition: !Equals [!Ref DataStore, dynamodb]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref HistoryTableName, ""]]
+        AssertDescription: The dynamodb data store requires HistoryTableName
+      - Assert: !Not [!Equals [!Ref HistoryTableArn, ""]]
+        AssertDescription: The dynamodb data store requires HistoryTableArn
+      - Assert: !Not [!Equals [!Ref HistoryKmsKeyArn, ""]]
+        AssertDescription: The dynamodb data store requires HistoryKmsKeyArn
 
 Resources:
   EdgeStack:
@@ -283,11 +355,16 @@ Resources:
         TaskMemory: !Ref TaskMemory
         ImageTag: !Ref ImageTag
         WebOrigin: !Ref WebOrigin
+        ServiceDesiredCount: !Ref ServiceDesiredCount
         ClusterArn: !Ref ClusterArn
         PrivateSubnetIds: !Join [",", !Ref PrivateSubnetIds]
         SvcSecurityGroupId: !Ref SvcSecurityGroupId
         KmsKeyArn: !Ref KmsKeyArn
         AlertTopicArn: !Ref AlertTopicArn
+        DataStore: !Ref DataStore
+        HistoryTableName: !Ref HistoryTableName
+        HistoryTableArn: !Ref HistoryTableArn
+        HistoryKmsKeyArn: !Ref HistoryKmsKeyArn
         AppSecretArn: !Ref AppSecretArn
         DbEndpointAddress: !Ref DbEndpointAddress
         DbPort: !Ref DbPort
@@ -327,6 +404,10 @@ Resources:
         KmsKeyArn: !Ref KmsKeyArn
         AlertTopicArn: !Ref AlertTopicArn
         DeadLetterQueueArn: !Ref DeadLetterQueueArn
+        DataStore: !Ref DataStore
+        HistoryTableName: !Ref HistoryTableName
+        HistoryTableArn: !Ref HistoryTableArn
+        HistoryKmsKeyArn: !Ref HistoryKmsKeyArn
         AppSecretArn: !Ref AppSecretArn
         DbEndpointAddress: !Ref DbEndpointAddress
         DbPort: !Ref DbPort
@@ -347,16 +428,13 @@ Resources:
         StrippedRegion: !Ref StrippedRegion
         AlertTopicArn: !Ref AlertTopicArn
         ClusterArn: !Ref ClusterArn
-        DbInstanceIdentifier: !Ref DbInstanceIdentifier
+        HistoryTableName: !Ref HistoryTableName
         LoadBalancerFullName: !GetAtt EdgeStack.Outputs.LoadBalancerFullName
         IngestRuleName: !GetAtt IngestionStack.Outputs.IngestRuleName
         AlarmServiceCpuPercent: !Ref AlarmServiceCpuPercent
         AlarmServiceMemoryPercent: !Ref AlarmServiceMemoryPercent
         AlarmAlb5xxCount: !Ref AlarmAlb5xxCount
         AlarmTarget5xxCount: !Ref AlarmTarget5xxCount
-        AlarmDbFreeStorageBytes: !Ref AlarmDbFreeStorageBytes
-        AlarmDbConnections: !Ref AlarmDbConnections
-        AlarmDbCpuPercent: !Ref AlarmDbCpuPercent
         ServiceNameAdd: !GetAtt ServicesStack.Outputs.ServiceNameAdd
         ServiceNameSub: !GetAtt ServicesStack.Outputs.ServiceNameSub
         ServiceNameMul: !GetAtt ServicesStack.Outputs.ServiceNameMul
@@ -367,6 +445,39 @@ Resources:
         TargetGroupFullNameMul: !GetAtt EdgeStack.Outputs.TargetGroupFullNameMul
         TargetGroupFullNameDiv: !GetAtt EdgeStack.Outputs.TargetGroupFullNameDiv
         TargetGroupFullNameHistory: !GetAtt EdgeStack.Outputs.TargetGroupFullNameHistory
+
+  NightStopStack:
+    Type: AWS::CloudFormation::Stack
+    Condition: IsDev
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TemplateURL: nested/night-stop.yaml
+      Parameters:
+        EnvironmentType: !Ref EnvironmentType
+        Context: !Ref Context
+        StrippedRegion: !Ref StrippedRegion
+        PermissionsBoundaryName: !Ref PermissionsBoundaryName
+        KmsKeyArn: !Ref KmsKeyArn
+        DeadLetterQueueArn: !Ref DeadLetterQueueArn
+        ClusterArn: !Ref ClusterArn
+        ServiceNameAdd: !GetAtt ServicesStack.Outputs.ServiceNameAdd
+        ServiceNameSub: !GetAtt ServicesStack.Outputs.ServiceNameSub
+        ServiceNameMul: !GetAtt ServicesStack.Outputs.ServiceNameMul
+        ServiceNameDiv: !GetAtt ServicesStack.Outputs.ServiceNameDiv
+        ServiceNameHistory: !GetAtt ServicesStack.Outputs.ServiceNameHistory
+        ServiceDesiredCount: !Ref ServiceDesiredCount
+        ServicesStopSchedule: !Ref ServicesStopSchedule
+        ServicesStartSchedule: !Ref ServicesStartSchedule
+        NatTimeZone: !Ref NatTimeZone
+        AlarmMuteSchedule: !Ref AlarmMuteSchedule
+        AlarmMuteDuration: !Ref AlarmMuteDuration
+        HealthyHostsAlarmNameAdd: !GetAtt AlarmsStack.Outputs.HealthyHostsAlarmNameAdd
+        HealthyHostsAlarmNameSub: !GetAtt AlarmsStack.Outputs.HealthyHostsAlarmNameSub
+        HealthyHostsAlarmNameMul: !GetAtt AlarmsStack.Outputs.HealthyHostsAlarmNameMul
+        HealthyHostsAlarmNameDiv: !GetAtt AlarmsStack.Outputs.HealthyHostsAlarmNameDiv
+        HealthyHostsAlarmNameHistory: !GetAtt AlarmsStack.Outputs.HealthyHostsAlarmNameHistory
+        Alb5xxAlarmName: !GetAtt AlarmsStack.Outputs.Alb5xxAlarmName
 
 Outputs:
   LoadBalancerDnsName:
