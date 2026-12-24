@@ -337,6 +337,16 @@ def test_dev_starts_outside_the_window(world: World, aws_tree: Path, hour: int, 
     assert run(world, aws_tree, when=panama(hour, minute)).failures == []
 
 
+@pytest.mark.parametrize(
+    ("tool", "minute", "refused"), [("terraform", 20, True), ("terraform", 19, False), ("", 20, False)]
+)
+def test_the_terraform_path_stops_starts_from_100_minutes_before(
+    world: World, aws_tree: Path, tool: str, minute: int, refused: bool
+) -> None:
+    report = run(world, aws_tree, environ=good_environ(IAC_TOOL=tool), when=panama(20, minute))
+    assert any("100 minutes" in f for f in report.failures) is refused
+
+
 def test_a_disabled_schedule_has_no_window(world: World, aws_tree: Path) -> None:
     path = aws_tree / "cloudformation" / "parameters" / "dev-us-east-2.json"
     data = json.loads(path.read_text())

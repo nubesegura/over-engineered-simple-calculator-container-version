@@ -38,7 +38,9 @@ updates:
       - /aws/terraform/components/cluster
       - /aws/terraform/components/database
       - /aws/terraform/components/db-rotation
+      - /aws/terraform/components/db-rotation-schedule
       - /aws/terraform/components/edge
+      - /aws/terraform/components/history-store
       - /aws/terraform/components/ingestion
       - /aws/terraform/components/nat-scheduler
       - /aws/terraform/components/network

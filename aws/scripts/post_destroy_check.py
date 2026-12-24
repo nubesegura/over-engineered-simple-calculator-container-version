@@ -7,6 +7,8 @@
 2. Every other resource the Resource Groups Tagging API lists with the `repo-name` (and `env-type`) tags. A
    listed resource that is gone or a tombstone (INACTIVE or stopped ECS items, deleted EC2 resources) does not count;
    KMS keys and secrets pending deletion are labelled, not counted.
+3. Two resources stay on purpose and are labelled: the history table and its key. A table whose key is not enabled
+   cannot be read any more, so it counts as a leftover.
 
 The baseline log bucket is never read or changed (no S3 call), the output holds no account id, ARN, or secret,
 and `IAC_TOOL` is not read. Only list and describe calls are made.
@@ -58,10 +60,11 @@ EC2_LOOKUPS = {
 
 @dataclass
 class Findings:
-    """One pass: leftovers, labelled residues that are expected and tombstones, as (category, item) pairs."""
+    """One pass: leftovers, labelled residues (expected, kept on purpose) and tombstones, as (category, item) pairs."""
 
     left: list[tuple[str, str]] = field(default_factory=list)
     expected: list[tuple[str, str]] = field(default_factory=list)
+    kept: list[tuple[str, str]] = field(default_factory=list)
     stale: int = 0
 
 
@@ -104,13 +107,23 @@ def _ec2_exists(ec2: Any, resource: str) -> bool:
     return bool(items)
 
 
-def _classify(arn: str, factory: ClientFactory, region: str) -> str:
-    """`left`, `expected` (pending deletion) or `stale` (gone or a tombstone) for one tagged resource."""
+def _classify(arn: str, factory: ClientFactory, region: str, name: str, env: str) -> str:
+    """`left`, `expected` (pending deletion), `kept` or `stale` (gone or a tombstone) for one tagged resource.
+
+    `name` is the value of the `Name` tag of the resource, when it has one.
+    """
     service, resource = arn.split(":")[2], arn.split(":", 5)[5]
     try:
         if service == "kms" and resource.startswith("key/"):
             state = factory("kms", region).describe_key(KeyId=arn)["KeyMetadata"]["KeyState"]
+            if state == "Enabled" and name == f"kms-{region.replace('-', '')}-oecalc-ecs-history-{env}":
+                return "kept"
             return "expected" if state == "PendingDeletion" else "left"
+        if service == "dynamodb" and resource == f"table/tb-{region.replace('-', '')}-oecalc-ecs-history-{env}":
+            table = factory("dynamodb", region).describe_table(TableName=resource.partition("/")[2])["Table"]
+            key = table.get("SSEDescription", {}).get("KMSMasterKeyArn", "")
+            state = factory("kms", region).describe_key(KeyId=key)["KeyMetadata"]["KeyState"] if key else ""
+            return "kept" if state == "Enabled" else "left"
         if service == "secretsmanager":
             return (
                 "expected"
@@ -132,12 +145,15 @@ def _tag_filters(repo_name: str, env: str) -> list[dict[str, Any]]:
     return [{"Key": "repo-name", "Values": [repo_name]}, {"Key": "env-type", "Values": [env]}]
 
 
-def _tagged_arns(tagging: Any, repo_name: str, env: str) -> list[str]:
-    arns: list[str] = []
+def _tagged_arns(tagging: Any, repo_name: str, env: str) -> list[tuple[str, str]]:
+    """(ARN, value of the `Name` tag or "") of every resource with the repository tags."""
+    arns: list[tuple[str, str]] = []
     token = ""
     while True:
         page = tagging.get_resources(TagFilters=_tag_filters(repo_name, env), PaginationToken=token)
-        arns += [str(item["ResourceARN"]) for item in page.get("ResourceTagMappingList", [])]
+        for item in page.get("ResourceTagMappingList", []):
+            name = next((str(tag["Value"]) for tag in item.get("Tags", []) if tag["Key"] == "Name"), "")
+            arns.append((str(item["ResourceARN"]), name))
         token = page.get("PaginationToken", "")
         if not token:
             return arns
@@ -153,12 +169,14 @@ def collect(repo_name: str, env: str, region: str, factory: ClientFactory) -> Fi
     findings.left += [
         ("elastic ip", str(item["AllocationId"])) for item in ec2.describe_addresses(Filters=tags)["Addresses"]
     ]
-    for arn in _tagged_arns(factory("resourcegroupstaggingapi", region), repo_name, env):
+    for arn, name in _tagged_arns(factory("resourcegroupstaggingapi", region), repo_name, env):
         if arn.split(":", 5)[5].partition("/")[0] in DIRECT_KINDS:
             continue
-        outcome = _classify(arn, factory, region)
+        outcome = _classify(arn, factory, region, name, env)
         if outcome == "stale":
             findings.stale += 1
+        elif outcome == "kept":
+            findings.kept.append(("kept", _short(arn)))
         else:
             (findings.left if outcome == "left" else findings.expected).append(
                 ("tagged resource" if outcome == "left" else "pending deletion", _short(arn))
@@ -168,7 +186,11 @@ def collect(repo_name: str, env: str, region: str, factory: ClientFactory) -> Fi
 
 def _report(findings: Findings, repo_name: str, env: str, emit: Emit) -> None:
     emit(f"Post-destroy check: repo-name={repo_name} env={env} (read-only)")
-    for title, rows in (("LEFT OVER", findings.left), ("Pending deletion (labelled, not counted)", findings.expected)):
+    for title, rows in (
+        ("LEFT OVER", findings.left),
+        ("Pending deletion (labelled, not counted)", findings.expected),
+        ("Kept on purpose (not counted)", findings.kept),
+    ):
         emit(f"{title}: {len(rows)}")
         for category, item in rows[:MAX_LISTED]:
             emit(redact(f"  - {category}: {item}"))

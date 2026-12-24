@@ -10,6 +10,7 @@ from starlette.testclient import TestClient
 from calculator_core.config import http_service, migrate_job
 from calculator_core.config.container import build_container
 from calculator_core.config.settings import load_settings
+from tests.fakes import history_table
 
 LOCAL_ENV = {"ENVIRONMENT": "local", "SERVICE_NAME": "calc-test-local"}
 MASTER_PASSWORD = "master-pw-for-tests"  # noqa: S105 - throwaway value
@@ -42,6 +43,36 @@ def test_history_service_serves_only_history() -> None:
 
     assert client.get("/api/ecs/v1/history").json() == {"items": [], "next_cursor": None}
     assert client.post("/api/v1/add", json={"a": 1, "b": 1}).status_code == 404
+
+
+@mock_aws
+def test_services_on_dynamodb_report_bypass_and_share_the_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, value in {
+        "AWS_ACCESS_KEY_ID": "testing",
+        "AWS_SECRET_ACCESS_KEY": "testing",
+        "AWS_DEFAULT_REGION": "us-east-2",
+    }.items():
+        monkeypatch.setenv(name, value)
+    boto3.client("dynamodb").create_table(**history_table("history"))
+    env = {
+        "ENVIRONMENT": "dev",
+        "DATA_STORE": "dynamodb",
+        "HISTORY_TABLE_NAME": "history",
+        "SERVICE_NAME": "calc-add",
+        "ALERT_TOPIC_ARN": "arn:aws:sns:us-east-2:000000000000:alerts",
+        "CORS_ALLOWED_ORIGIN": "https://app.example.test",
+    }
+    container = build_container(load_settings(env))
+    add = TestClient(http_service.build_service_app("calc-add", container))
+    history = TestClient(http_service.build_service_app("history", container))
+
+    response = add.post("/api/v1/add", json={"a": 6, "b": 3})
+
+    assert response.headers["x-cache"] == "BYPASS"
+    [item] = history.get("/api/v1/history").json()["items"]
+    assert item["result"] == response.json()["result"]
 
 
 def test_unknown_service_is_rejected() -> None:

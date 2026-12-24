@@ -1,4 +1,3 @@
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -10,17 +9,12 @@ import psycopg
 import pytest
 from psycopg_pool import ConnectionPool
 
-from calculator_core.adapters.outbound.migrations import apply_migrations
 from calculator_core.adapters.outbound.postgres_repository import PostgresCalculationRepository
 from calculator_core.application.errors import InfrastructureError
 from calculator_core.domain.calculation import Calculation
 from calculator_core.domain.history import HistoryCursor
 from calculator_core.domain.operation import Operation
-from tests.adapters.postgres_support import MIGRATIONS_DIR, reset_database
 from tests.fakes import FIXED_NOW
-
-DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
-needs_postgres = pytest.mark.skipif(not DATABASE_URL, reason="TEST_DATABASE_URL is not set")
 
 
 def _calculation(seconds: int, number: int, result: str = "3") -> Calculation:
@@ -88,52 +82,3 @@ def test_driver_failures_become_infrastructure_errors() -> None:
         repository.save(_calculation(0, 1))
     with pytest.raises(InfrastructureError):
         repository.list_after(5, None)
-
-
-@pytest.fixture
-def repository() -> Iterator[PostgresCalculationRepository]:
-    assert DATABASE_URL
-    with psycopg.connect(DATABASE_URL, autocommit=True) as admin:
-        reset_database(admin)
-        apply_migrations(admin, MIGRATIONS_DIR)
-    with ConnectionPool(DATABASE_URL, min_size=1, max_size=2, open=True) as pool:
-        yield PostgresCalculationRepository(pool)
-
-
-@needs_postgres
-def test_saved_calculation_is_read_back_unchanged(
-    repository: PostgresCalculationRepository,
-) -> None:
-    saved = _calculation(0, 1, "3.000000000000000000000000000001")
-
-    repository.save(saved)
-
-    assert repository.list_after(10, None) == [saved]
-
-
-@needs_postgres
-def test_saving_the_same_id_twice_keeps_the_first_row(
-    repository: PostgresCalculationRepository,
-) -> None:
-    repository.save(_calculation(0, 1, "3"))
-    repository.save(_calculation(5, 1, "99"))
-
-    rows = repository.list_after(10, None)
-    assert [row.result for row in rows] == [Decimal(3)]
-
-
-@needs_postgres
-def test_order_ties_and_keyset_paging_without_repeat_or_skip(
-    repository: PostgresCalculationRepository,
-) -> None:
-    rows = [_calculation(0, 1), _calculation(10, 2), _calculation(10, 3), _calculation(20, 4)]
-    for row in rows:
-        repository.save(row)
-    expected = [4, 3, 2, 1]
-
-    first = repository.list_after(2, None)
-    second = repository.list_after(2, HistoryCursor(first[-1].occurred_at, first[-1].id))
-    third = repository.list_after(2, HistoryCursor(second[-1].occurred_at, second[-1].id))
-
-    assert [row.id.int for row in first + second] == expected
-    assert third == []

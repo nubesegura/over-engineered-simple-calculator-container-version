@@ -7,7 +7,9 @@ name: Destroy DEV
 #   4. there is no destroy workflow for prod.
 # The order of the teardown (NAT off, bucket emptied, app root, foundation root, leftover check) is in aws/scripts/cfn_destroy.py.
 # With the variable IAC_TOOL = terraform the units of aws/terraform are destroyed instead: NAT off first, then the units in
-# the reverse of the apply order of deploy.yml, each with a saved destroy plan that may only delete.
+# the reverse of the apply order of deploy.yml, each with a saved destroy plan that may only delete. The history-store unit
+# is in no list: the history table and its key are kept.
+# Scope "unused-store" (terraform and DATA_STORE=dynamodb only) removes just the PostgreSQL units of a running environment.
 on:
   workflow_dispatch:
     inputs:
@@ -22,6 +24,17 @@ on:
         description: "Only for mode destroy: type the name of this repository"
         type: string
         required: false
+      scope:
+        description: "environment = everything but the history table (default); unused-store = only the unused PostgreSQL units"
+        type: choice
+        options:
+          - environment
+          - unused-store
+        default: environment
+      auth_check_passed:
+        description: "Only for destroy of unused-store: the deployment proof and the authenticated test passed on the running version"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,8 +42,9 @@ permissions:
 env:
   PYTHON_VERSION: "3.14"
   # Terraform path: the units of deploy.yml in reverse order, in two calls so that no AWS session runs near one hour.
-  TF_DESTROY_FIRST_UNITS: alarms ingestion services edge cache cluster db-rotation
+  TF_DESTROY_FIRST_UNITS: alarms ingestion services edge db-rotation-schedule cache cluster db-rotation
   TF_DESTROY_LAST_UNITS: database storage registry nat-scheduler security network
+  TF_UNUSED_STORE_UNITS: db-rotation-schedule cache db-rotation database
 
 jobs:
   destroy:
@@ -47,11 +61,16 @@ jobs:
       cancel-in-progress: false
     env:
       IAC_TOOL: ${{ vars.IAC_TOOL || 'cloudformation' }}
+      DATA_STORE_VARIABLE: ${{ vars.DATA_STORE || 'postgres' }} # only checked
+      # What the unit files read: always dynamodb, so that no destroy needs the outputs of a PostgreSQL unit.
+      DATA_STORE: dynamodb
     steps:
       - name: Reject an unsupported IaC selector
         run: |
-          if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL" != "terraform" ]; then
-            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default."
+          selection="$DATA_STORE_VARIABLE:$IAC_TOOL"
+          if [ "$IAC_TOOL" != "cloudformation" ] && [ "$IAC_TOOL" != "terraform" ] ||
+            { [ "$DATA_STORE_VARIABLE" != "postgres" ] && [ "$selection" != "dynamodb:terraform" ]; }; then
+            echo "::error::Unsupported value for the IAC_TOOL variable. Unset it to use the default. DATA_STORE is postgres (default), or dynamodb with terraform."
             exit 1
           fi
 
@@ -63,6 +82,8 @@ jobs:
           MODE: ${{ inputs.mode }}
           CONFIRM: ${{ inputs.confirm }}
           REPO_NAME: ${{ github.event.repository.name }}
+          SCOPE: ${{ inputs.scope }}
+          AUTH_CHECK_PASSED: ${{ inputs.auth_check_passed }}
         run: |
           if [ "$GITHUB_REF" != "refs/heads/develop" ]; then
             echo "::error::Only the develop branch can destroy the dev environment (got $GITHUB_REF)"
@@ -76,7 +97,21 @@ jobs:
             echo "::error::To destroy, type the repository name ($REPO_NAME) in the 'confirm' input"
             exit 1
           fi
-          echo "Mode: $MODE"
+          if [ "$SCOPE" != "environment" ] && [ "$SCOPE" != "unused-store" ]; then
+            echo "::error::Scope must be environment or unused-store"
+            exit 1
+          fi
+          if [ "$SCOPE" = "unused-store" ]; then
+            if [ "$DATA_STORE_VARIABLE" != "dynamodb" ]; then
+              echo "::error::Scope unused-store needs the variable DATA_STORE=dynamodb: the store in use is never removed"
+              exit 1
+            fi
+            if [ "$MODE" = "destroy" ] && [ "$AUTH_CHECK_PASSED" != "true" ]; then
+              echo "::error::Tick 'auth_check_passed' once the deployment proof and the authenticated test passed on the running version"
+              exit 1
+            fi
+          fi
+          echo "Mode: $MODE, scope: $SCOPE"
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -139,7 +174,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: "Terraform: read the outputs for the NAT switch"
-        if: ${{ env.IAC_TOOL == 'terraform' }}
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.scope == 'environment' }}
         uses: ./.github/actions/tf-units
         with:
           units: network nat-scheduler
@@ -148,11 +183,20 @@ jobs:
       # Refuses while shared-resources weighs this backend. Mode destroy turns the NAT off and waits until the gateway
       # is deleted and its Elastic IP released, before any unit is destroyed.
       - name: "Terraform: front check and NAT off"
-        if: ${{ env.IAC_TOOL == 'terraform' }}
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.scope == 'environment' }}
         env:
           MODE: ${{ inputs.mode }}
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: python aws/scripts/cfn_destroy.py --env dev --mode "$MODE" --tf-outputs "$RUNNER_TEMP/tf/outputs"
+
+      # Refuses while a service, the ingest rule or a running task still uses a PostgreSQL task definition.
+      - name: "Terraform: check that nothing uses PostgreSQL"
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.scope == 'unused-store' }}
+        env:
+          MODE: ${{ inputs.mode }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: >-
+          python aws/scripts/cfn_destroy.py --env dev --mode "$MODE" --tf-outputs "$RUNNER_TEMP/tf/outputs" --unused-store
 
       # One session lasts one hour: it is renewed before each half of the units and before the final steps.
       - name: "Terraform: renew the credentials for the first units"
@@ -172,11 +216,11 @@ jobs:
           COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
           COGNITO_APP_CLIENT_ID: ${{ vars.COGNITO_APP_CLIENT_ID }}
         with:
-          units: ${{ env.TF_DESTROY_FIRST_UNITS }}
+          units: ${{ inputs.scope == 'unused-store' && env.TF_UNUSED_STORE_UNITS || env.TF_DESTROY_FIRST_UNITS }}
           mode: ${{ inputs.mode == 'destroy' && 'destroy' || 'destroy-plan' }}
 
       - name: "Terraform: renew the credentials for the last units"
-        if: ${{ env.IAC_TOOL == 'terraform' }}
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.scope == 'environment' }}
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ secrets.ROLE_ARN }}
@@ -186,7 +230,7 @@ jobs:
           mask-aws-account-id: true
 
       - name: "Terraform: plan or destroy the last units"
-        if: ${{ env.IAC_TOOL == 'terraform' }}
+        if: ${{ env.IAC_TOOL == 'terraform' && inputs.scope == 'environment' }}
         uses: ./.github/actions/tf-units
         env:
           COGNITO_USER_POOL_ID: ${{ vars.COGNITO_USER_POOL_ID }}
@@ -209,13 +253,16 @@ jobs:
         if: ${{ env.IAC_TOOL == 'terraform' && inputs.mode == 'destroy' }}
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
-        run: >-
-          python aws/scripts/cfn_destroy.py --env dev --mode destroy --tf-outputs "$RUNNER_TEMP/tf/outputs" --after-units
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          FLAGS=()
+          if [ "$SCOPE" = "unused-store" ]; then FLAGS+=(--unused-store); fi
+          python aws/scripts/cfn_destroy.py --env dev --mode destroy --tf-outputs "$RUNNER_TEMP/tf/outputs" --after-units "${FLAGS[@]}"
 
       # Read-only. Lists what the destroy left behind (by the repo-name tag, NAT gateways and Elastic IPs included).
       # Deletes can lag in the tagging index, so it is retried. Nothing is copied to the step summary (S1).
       - name: Verify nothing is left behind
-        if: ${{ inputs.mode == 'destroy' }}
+        if: ${{ inputs.mode == 'destroy' && inputs.scope == 'environment' }}
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
         run: python aws/scripts/post_destroy_check.py --repo-name "${GITHUB_REPOSITORY#*/}" --env dev --region "$AWS_REGION" --retries 4 --wait 60

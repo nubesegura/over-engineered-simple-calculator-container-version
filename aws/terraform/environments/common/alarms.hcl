@@ -1,5 +1,5 @@
-# CPU, memory and target health per service, load balancer 5XX, database and ingest rule alarms. The queue, NAT
-# scheduler and rotation alarms live in their units.
+# CPU, memory and target health per service, load balancer 5XX, ingest rule and history table throttle alarms. The
+# database, queue, NAT scheduler and rotation alarms live in their units.
 locals {
   # Mocks in a plan only when the caller asks (review-only, local previews): a deploy never plans with them.
   mock_commands = get_env("TG_ALLOW_MOCKS", "false") == "true" ? ["init", "validate", "plan", "show"] : ["init", "validate"]
@@ -45,14 +45,6 @@ dependency "edge" {
   mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
-dependency "database" {
-  config_path = "../database"
-  mock_outputs = {
-    identifier = "mock-db"
-  }
-  mock_outputs_allowed_terraform_commands = local.mock_commands
-}
-
 dependency "ingestion" {
   config_path = "../ingestion"
   mock_outputs = {
@@ -61,20 +53,29 @@ dependency "ingestion" {
   mock_outputs_allowed_terraform_commands = local.mock_commands
 }
 
+dependency "history_store" {
+  config_path = "../history-store"
+  mock_outputs = {
+    table_name = "mock-history"
+  }
+  mock_outputs_allowed_terraform_commands = local.mock_commands
+}
+
 inputs = {
-  alert_topic_arn        = dependency.security.outputs.alert_topic_arn
-  cluster_name           = dependency.cluster.outputs.cluster_name
-  service_names          = dependency.services.outputs.service_names
-  listener_arn           = dependency.edge.outputs.listener_arn
-  target_group_arns      = dependency.edge.outputs.target_group_arns
-  db_instance_identifier = dependency.database.outputs.identifier
-  ingest_rule_arn        = dependency.ingestion.outputs.ingest_rule_arn
+  alert_topic_arn    = dependency.security.outputs.alert_topic_arn
+  cluster_name       = dependency.cluster.outputs.cluster_name
+  service_names      = dependency.services.outputs.service_names
+  listener_arn       = dependency.edge.outputs.listener_arn
+  target_group_arns  = dependency.edge.outputs.target_group_arns
+  ingest_rule_arn    = dependency.ingestion.outputs.ingest_rule_arn
+  history_table_name = dependency.history_store.outputs.table_name
+
+  mute_schedule = local.env_vars.locals.alarm_mute_schedule
+  mute_duration = local.env_vars.locals.alarm_mute_duration
+  time_zone     = local.env_vars.locals.nat_time_zone
 
   service_cpu_percent    = local.env_vars.locals.alarm_service_cpu_percent
   service_memory_percent = local.env_vars.locals.alarm_service_memory_percent
   alb_5xx_count          = local.env_vars.locals.alarm_alb_5xx_count
   target_5xx_count       = local.env_vars.locals.alarm_target_5xx_count
-  db_free_storage_bytes  = local.env_vars.locals.alarm_db_free_storage_bytes
-  db_connections         = local.env_vars.locals.alarm_db_connections
-  db_cpu_percent         = local.env_vars.locals.alarm_db_cpu_percent
 }

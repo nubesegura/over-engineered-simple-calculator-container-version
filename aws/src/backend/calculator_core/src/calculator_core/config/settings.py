@@ -10,14 +10,14 @@ from dataclasses import dataclass
 # Names the implementation that answers; sent in every calculation response (never configurable).
 BACKEND_NAME = "ecs"
 ENVIRONMENTS = ("local", "dev", "prod")
-_REQUIRED_OUTSIDE_LOCAL = (
-    "SERVICE_NAME",
-    "APP_SECRET_ARN",
-    "DB_HOST",
-    "DB_NAME",
-    "ALERT_TOPIC_ARN",
-    "CORS_ALLOWED_ORIGIN",
-)
+POSTGRES = "postgres"
+DYNAMODB = "dynamodb"
+DATA_STORES = (POSTGRES, DYNAMODB)
+_REQUIRED_OUTSIDE_LOCAL = ("SERVICE_NAME", "ALERT_TOPIC_ARN", "CORS_ALLOWED_ORIGIN")
+_REQUIRED_BY_STORE = {
+    POSTGRES: ("APP_SECRET_ARN", "DB_HOST", "DB_NAME"),
+    DYNAMODB: ("HISTORY_TABLE_NAME",),
+}
 _DEFAULT_DB_PORT = 5432
 _LOCAL_ORIGIN = "http://localhost:3000"
 
@@ -39,6 +39,8 @@ class Settings:
     redis_host: str = ""
     redis_port: int = 6379
     redis_tls: bool = True
+    data_store: str = POSTGRES
+    history_table_name: str = ""
 
     @property
     def is_local(self) -> bool:
@@ -54,9 +56,14 @@ def load_settings(env: Mapping[str, str]) -> Settings:
     def value(name: str, default: str = "") -> str:
         return env.get(name, "").strip() or default
 
-    problems = [
-        f"{name} is required" for name in _REQUIRED_OUTSIDE_LOCAL if not local and not value(name)
-    ]
+    data_store = value("DATA_STORE", POSTGRES)
+    if data_store not in DATA_STORES:
+        raise SettingsError(f"DATA_STORE must be one of: {', '.join(DATA_STORES)}.")
+    required = () if local else _REQUIRED_OUTSIDE_LOCAL + _REQUIRED_BY_STORE[data_store]
+    problems = [f"{name} is required" for name in required if not value(name)]
+    if data_store == DYNAMODB and not local:
+        # The database and cache variables belong to the other store: they are not read.
+        env = {name: raw for name, raw in env.items() if not _is_postgres_variable(name)}
     port = _parse_port(value("DB_PORT"), problems, name="DB_PORT", default=_DEFAULT_DB_PORT)
     origin = value("CORS_ALLOWED_ORIGIN", _LOCAL_ORIGIN if local else "")
     if origin == "*":
@@ -77,7 +84,13 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         redis_host=value("REDIS_HOST", ""),
         redis_port=redis_port,
         redis_tls=redis_tls,
+        data_store=data_store,
+        history_table_name=value("HISTORY_TABLE_NAME") if data_store == DYNAMODB else "",
     )
+
+
+def _is_postgres_variable(name: str) -> bool:
+    return name == "APP_SECRET_ARN" or name.startswith(("DB_", "REDIS_"))
 
 
 def _parse_port(raw: str, problems: list[str], name: str = "DB_PORT", default: int = 5432) -> int:

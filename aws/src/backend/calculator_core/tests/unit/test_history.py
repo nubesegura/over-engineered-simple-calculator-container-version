@@ -111,6 +111,12 @@ def test_cursor_without_timezone_is_rejected() -> None:
         decode_cursor(forged)
 
 
+@pytest.mark.parametrize("time", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+def test_cursor_whose_time_overflows_in_utc_is_rejected(time: str) -> None:
+    with pytest.raises(InvalidCursorError):
+        decode_cursor(_forge({"t": time, "i": str(UUID(int=1))}))
+
+
 def _forge(payload: dict[str, str]) -> str:
     raw = json.dumps(payload).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")

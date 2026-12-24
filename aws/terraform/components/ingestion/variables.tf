@@ -75,22 +75,26 @@ variable "alert_topic_arn" {
 
 variable "app_secret_arn" {
   type        = string
-  description = "ARN of the application secret (never its value)."
+  description = "ARN of the application secret (never its value; postgres store)."
+  default     = null
 }
 
 variable "db_host" {
   type        = string
-  description = "DNS name of the database instance."
+  description = "DNS name of the database instance (postgres store)."
+  default     = null
 }
 
 variable "db_port" {
   type        = number
-  description = "Port of the database instance."
+  description = "Port of the database instance (postgres store)."
+  default     = null
 }
 
 variable "db_name" {
   type        = string
-  description = "Name of the database."
+  description = "Name of the database (postgres store)."
+  default     = null
 }
 
 variable "repository_url" {
@@ -116,4 +120,43 @@ variable "ingest_bucket_arn" {
 variable "dead_letter_queue_arn" {
   type        = string
   description = "ARN of the dead-letter queue of the rule targets."
+}
+
+variable "data_store" {
+  type        = string
+  description = "Store of the history: postgres (database, application secret and cache) or dynamodb (history table)."
+  default     = "postgres"
+
+  validation {
+    condition     = contains(["postgres", "dynamodb"], var.data_store)
+    error_message = "data_store must be postgres or dynamodb."
+  }
+
+  validation {
+    condition     = var.data_store != "postgres" || alltrue([for v in [var.app_secret_arn, var.db_host, var.db_port, var.db_name] : v != null])
+    error_message = "The postgres store needs app_secret_arn, db_host, db_port and db_name."
+  }
+
+  validation {
+    condition     = var.data_store != "dynamodb" || alltrue([for v in [var.history_table_name, var.history_table_arn, var.history_kms_key_arn] : v != null])
+    error_message = "The dynamodb store needs history_table_name, history_table_arn and history_kms_key_arn."
+  }
+}
+
+variable "history_table_name" {
+  type        = string
+  description = "Name of the history table (dynamodb store)."
+  default     = null
+}
+
+variable "history_table_arn" {
+  type        = string
+  description = "ARN of the history table (dynamodb store)."
+  default     = null
+}
+
+variable "history_kms_key_arn" {
+  type        = string
+  description = "ARN of the key of the history table (dynamodb store)."
+  default     = null
 }

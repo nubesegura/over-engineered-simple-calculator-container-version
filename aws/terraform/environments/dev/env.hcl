@@ -4,6 +4,11 @@ locals {
   env        = "dev"
   aws_region = "us-east-2"
 
+  # --- Data store ---
+  # dynamodb or postgres (GitHub variable DATA_STORE of the dev environment in the workflows). The services and the
+  # ingest task read the store of this value; postgres also needs the database, db-rotation and cache units.
+  data_store = get_env("DATA_STORE", "postgres")
+
   # --- Security ---
   # Baseline permissions boundary that every role carries (owned by the account baseline).
   permissions_boundary_name = "iamp-useast2-baseline-boundary-org"
@@ -26,6 +31,14 @@ locals {
   nat_on_schedule      = "cron(0 8 * * ? *)"  # 08:00 on
   nat_time_zone        = "America/Panama"
 
+  # --- Night stop of the services (nat_time_zone) ---
+  # The services go to 0 before the NAT is removed and come back after it is created.
+  services_stop_schedule  = "cron(50 21 * * ? *)" # 21:50 to 0 tasks
+  services_start_schedule = "cron(15 8 * * ? *)"  # 08:15 to service_desired_count
+  # Alarm actions muted from 21:45 to 08:45: it starts before the stop and ends 30 minutes after the start.
+  alarm_mute_schedule = "cron(45 21 * * *)" # five fields, as the mute rule takes them
+  alarm_mute_duration = "PT11H"
+
   # --- Ingestion bucket ---
   ingest_processed_retention_days = 30
   ingest_rejected_retention_days  = 30
@@ -46,8 +59,6 @@ locals {
   # --- Application secret and its rotation ---
   # Dev is destroyed and recreated often: with a recovery window the secret name stays reserved.
   secret_recovery_window_days = 0
-  # Turn on after the first successful migration, which creates the database user.
-  rotation_enabled = false
   # Window inside the NAT-on hours (14:00 to 22:00 UTC = 09:00 to 17:00 America/Panama).
   rotation_window_start_hour_utc = 14
   rotation_window_duration       = "8h"

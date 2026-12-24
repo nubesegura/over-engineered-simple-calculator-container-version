@@ -25,21 +25,27 @@ CHECK = ROOT / ".github" / "actions" / "tf-units" / "check.jq"
 
 
 @pytest.mark.parametrize(
-    ("workflow", "tool", "target", "code"),
+    ("workflow", "tool", "target", "store", "code"),
     [
-        ("deploy", "cloudformation", "prod", 0),
-        ("deploy", "terraform", "dev", 0),
-        ("deploy", "terraform", "prod", 1),
-        ("deploy", "other", "dev", 1),
-        ("destroy-dev", "cloudformation", "dev", 0),
-        ("destroy-dev", "terraform", "dev", 0),
-        ("destroy-dev", "other", "dev", 1),
+        ("deploy", "cloudformation", "prod", "postgres", 0),
+        ("deploy", "terraform", "dev", "postgres", 0),
+        ("deploy", "terraform", "dev", "dynamodb", 0),
+        ("deploy", "terraform", "prod", "postgres", 1),
+        ("deploy", "other", "dev", "postgres", 1),
+        ("deploy", "terraform", "dev", "other", 1),
+        ("deploy", "cloudformation", "dev", "dynamodb", 1),
+        ("destroy-dev", "cloudformation", "dev", "postgres", 0),
+        ("destroy-dev", "terraform", "dev", "dynamodb", 0),
+        ("destroy-dev", "other", "dev", "postgres", 1),
+        ("destroy-dev", "cloudformation", "dev", "dynamodb", 1),
     ],
 )
-def test_the_first_step_refuses_an_unsupported_selector(workflow: str, tool: str, target: str, code: int) -> None:
+def test_the_first_step_refuses_an_unsupported_selector(
+    workflow: str, tool: str, target: str, store: str, code: int
+) -> None:
     data = yaml.safe_load((ROOT / ".github" / "workflows" / f"{workflow}.yml").read_text(encoding="utf-8"))
     step = next(iter(data["jobs"].values()))["steps"][0]
-    environ = {**os.environ, "IAC_TOOL": tool, "TARGET": target}
+    environ = {**os.environ, "IAC_TOOL": tool, "TARGET": target, "DATA_STORE": store, "DATA_STORE_VARIABLE": store}
     result = subprocess.run(["bash", "-e", "-c", step["run"]], env=environ, capture_output=True, text=True, check=False)  # noqa: S603, S607
     assert result.returncode == code
 
@@ -81,7 +87,7 @@ def test_the_plan_check_blocks_delete_forget_and_replace_but_not_a_task_revision
 def test_mock_outputs_reach_a_plan_only_when_asked() -> None:
     common = ROOT / "aws" / "terraform" / "environments" / "common"
     units = yaml.safe_load((ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8"))["env"]
-    for unit in f"{units['TF_FOUNDATION_UNITS']} {units['TF_APP_UNITS']}".split():
+    for unit in " ".join(units[key] for key in units if key.endswith("_UNITS")).split():
         text = (common / f"{unit}.hcl").read_text(encoding="utf-8")
         allowed = re.findall(r"mock_outputs_allowed_terraform_commands = (.+)", text)
         assert set(allowed) <= {"local.mock_commands"}, unit
@@ -95,9 +101,17 @@ def test_destroy_turns_the_nat_off_first_and_runs_the_units_in_reverse() -> None
     deploy, destroy = (
         yaml.safe_load((workflows / f"{name}.yml").read_text(encoding="utf-8")) for name in ("deploy", "destroy-dev")
     )
-    applied = f"{deploy['env']['TF_FOUNDATION_UNITS']} {deploy['env']['TF_APP_UNITS']}".split()
-    halves = [destroy["env"][f"TF_DESTROY_{half}_UNITS"] for half in ("FIRST", "LAST")]
-    assert " ".join(halves).split() == applied[::-1]
+    applied = " ".join(value for key, value in deploy["env"].items() if key.endswith("_UNITS")).split()
+    halves = " ".join(destroy["env"][f"TF_DESTROY_{half}_UNITS"] for half in ("FIRST", "LAST")).split()
+    assert sorted(halves) == sorted(set(applied) - {"history-store"})  # the table is kept
+    units = "alarms ingestion services edge db-rotation-schedule cache cluster db-rotation database storage registry"
+    assert halves == f"{units} nat-scheduler security network".split()
+    assert destroy["env"]["TF_UNUSED_STORE_UNITS"].split() == [
+        "db-rotation-schedule",
+        "cache",
+        "db-rotation",
+        "database",
+    ]
     names = [step.get("name", "") for step in destroy["jobs"]["destroy"]["steps"]]
     order = ["front check and NAT off"]
     for half in ("first units", "last units", "final steps"):
@@ -167,22 +181,24 @@ def test_the_terraform_destroy_steps_around_the_units(tmp_path: Path) -> None:
     assert run() == 1
 
 
+@pytest.mark.parametrize(("store", "last"), [("postgres", "migration:run"), ("dynamodb", "push:")])
 def test_the_unit_outputs_drive_nat_push_migration_and_smoke_test(
-    tmp_path: Path, aws_tree: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, aws_tree: Path, capsys: pytest.CaptureFixture[str], store: str, last: str
 ) -> None:
     repository = "123456789012.dkr.ecr.us-east-2.amazonaws.com/fake"
     units: dict[str, dict[str, object]] = {
         "nat-scheduler": {"function_name": "fake-nat-function-01"},
-        "network": {"vpc_id": "vpc-0fake0001"},
-        "cluster": {
-            "migrate_subnet_ids": ["subnet-0fake1", "subnet-0fake2"],
-            "migrate_security_group_id": "sg-0fake0001",
-            "cluster_arn": "arn:aws:ecs:us-east-2:123456789012:cluster/fake",
-            "migrate_task_definition_arn": "arn:aws:ecs:us-east-2:123456789012:task-definition/fake:1",
-        },
+        "network": {"vpc_id": "vpc-0fake0001", "private_subnet_ids": ["subnet-0fake1", "subnet-0fake2"]},
+        "cluster": {"cluster_arn": "arn:aws:ecs:us-east-2:123456789012:cluster/fake"},
         "registry": {"repository_urls": {image.name: f"{repository}-{image.name}" for image in images.IMAGES}},
         "edge": {"dns_name": ALB},
     }
+    if store == "postgres":
+        units["db-rotation"] = {
+            "migrate_subnet_ids": ["subnet-0fake1", "subnet-0fake2"],
+            "migrate_security_group_id": "sg-0fake0001",
+            "migrate_task_definition_arn": "arn:aws:ecs:us-east-2:123456789012:task-definition/fake:1",
+        }
     for unit, values in units.items():
         content = {name: {"value": value} for name, value in values.items()}
         (tmp_path / f"{unit}.json").write_text(json.dumps(content), encoding="utf-8")
@@ -190,7 +206,7 @@ def test_the_unit_outputs_drive_nat_push_migration_and_smoke_test(
 
     code = cfn_deploy.main(
         ["deploy", "--env", "dev", "--tf-outputs", str(tmp_path)],
-        environ={"IMAGE_TAG": "0" * 40},
+        environ={"IMAGE_TAG": "0" * 40, "DATA_STORE": store},
         factory=world.factory,
         runner=world.runner,
         sleep=world.sleep,
@@ -199,10 +215,82 @@ def test_the_unit_outputs_drive_nat_push_migration_and_smoke_test(
 
     assert code == 0
     assert world.events[0] == "nat_on"
-    assert world.events[-1] == "migration:run"
+    assert world.events[-1].startswith(last)
     assert len([e for e in world.events if e.startswith("push:")]) == len(images.IMAGES)
     smoke = ["--env", "dev", "--tf-outputs", str(tmp_path)]
     assert smoke_test.main(smoke, curl=ScriptedCurl(GOOD_POST, GOOD_OPTIONS), aws_root=aws_tree) == 0
     shown = [line for line in capsys.readouterr().out.splitlines() if not line.startswith("::add-mask::")]
     assert "123456789012" not in "\n".join(shown)
     assert ALB not in "\n".join(shown)
+
+
+class RunningStore:
+    """One service whose task definition names its data store; no running task and no ingest rule target."""
+
+    def __init__(self, store: str) -> None:
+        self.store = store
+
+    def list_services(self, **kwargs: object) -> dict[str, list[str]]:
+        return {"serviceArns": ["service"]}
+
+    def describe_services(self, **kwargs: object) -> dict[str, object]:
+        return {"services": [{"taskDefinition": "definition"}]}
+
+    def list_tasks(self, **kwargs: object) -> dict[str, list[str]]:
+        return {"taskArns": []}
+
+    def list_targets_by_rule(self, **kwargs: object) -> dict[str, list[str]]:
+        return {"Targets": []}
+
+    def describe_task_definition(self, **kwargs: object) -> dict[str, object]:
+        environment = [{"name": "DATA_STORE", "value": self.store}]
+        return {"taskDefinition": {"containerDefinitions": [{"environment": environment}]}}
+
+
+@pytest.mark.parametrize(("store", "code"), [("dynamodb", 0), ("postgres", 1)])
+def test_unused_store_refuses_while_a_task_definition_uses_postgres(tmp_path: Path, store: str, code: int) -> None:
+    world = DestroyWorld()
+    world.factory.clients["ecs"] = world.factory.clients["events"] = RunningStore(store)
+    arguments = ["--env", "dev", "--mode", "plan", "--tf-outputs", str(tmp_path), "--unused-store"]
+    environ = {"AWS_REGION": "us-east-2"}
+    assert cfn_destroy.main(arguments, environ=environ, factory=world.factory, emit=lambda line: None) == code
+
+
+@pytest.mark.parametrize(("running", "code"), [("2", 0), ("1", 1)])
+def test_the_proof_fails_on_an_old_task_definition(tmp_path: Path, running: str, code: int) -> None:
+    outputs: dict[str, dict[str, object]] = {
+        "cluster": {"cluster_arn": "cluster"},
+        "storage": {"ingest_bucket_name": "bucket"},
+        "services": {"service_names": {"add": "add"}, "task_definition_arns": {"add": "family/add:2"}},
+        "ingestion": {"task_definition_arn": "family/ingest:2"},
+    }
+    folder = tmp_path / "tf" / "outputs"
+    folder.mkdir(parents=True)
+    for unit, values in outputs.items():
+        content = {name: {"value": value} for name, value in values.items()}
+        (folder / f"{unit}.json").write_text(json.dumps(content), encoding="utf-8")
+    overrides = {"containerOverrides": [{"environment": [{"value": "incoming/deploy-proof-7-1.csv"}]}]}
+    task: dict[str, object] = {
+        "lastStatus": "STOPPED",
+        "taskDefinitionArn": "family/ingest:2",
+        "containers": [{"exitCode": 0}],
+    }
+    task |= {"overrides": overrides}
+    fake = f"""#!/usr/bin/env bash
+case "$*" in
+  *describe-services*) printf 'COMPLETED\\tfamily/add:{running}\\n' ;;
+  *list-tasks*) echo task ;;
+  *describe-tasks*) echo '{json.dumps({"tasks": [task]})}' ;;
+  *"reports/"*) echo '{{"saved": 1}}' ;;
+esac
+"""
+    for name, body in (("aws", fake), ("sleep", "#!/usr/bin/env bash\n")):
+        (tmp_path / name).write_text(body, encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    data = yaml.safe_load((ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8"))
+    steps = data["jobs"]["deploy"]["steps"]
+    script = next(step["run"] for step in steps if step.get("name") == "Terraform: proof of the deployment")
+    environ = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path)}
+    environ |= {"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+    result = subprocess.run(["bash", "-e", "-c", script], env=environ, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert result.returncode == code, result.stdout

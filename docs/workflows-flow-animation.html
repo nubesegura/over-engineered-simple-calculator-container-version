@@ -710,17 +710,17 @@ const DATA = {
    "file": "deploy.yml",
    "job": "deploy",
    "name": "Deploy: checks, builds",
-   "meta": "ubuntu-latest, 60 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write",
+   "meta": "ubuntu-latest, 90 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write",
    "summary": "Everything before AWS credentials exist: selector, branch and mode checks, tools, and the offline builds of the templates and the seven images.",
    "tasks": [
     {
      "t": "Reject other IaC selector",
-     "do": "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev, otherwise the job fails before the checkout.",
+     "do": "First step: IAC_TOOL must be unset or cloudformation, or terraform for dev; DATA_STORE unset or postgres, or dynamodb for dev with terraform. Otherwise the job fails before the checkout.",
      "steps": [
       "Reject an unsupported IaC selector"
      ],
      "lines": [
-      62
+      67
      ]
     },
     {
@@ -730,7 +730,7 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      71
+      78
      ]
     },
     {
@@ -740,7 +740,7 @@ const DATA = {
       "Validate the branch and the mode"
      ],
      "lines": [
-      74
+      81
      ]
     },
     {
@@ -751,8 +751,8 @@ const DATA = {
       "Install script dependencies"
      ],
      "lines": [
-      107,
-      113
+      114,
+      120
      ]
     },
     {
@@ -762,7 +762,7 @@ const DATA = {
       "Setup SAM CLI"
      ],
      "lines": [
-      121
+      128
      ]
     },
     {
@@ -773,8 +773,8 @@ const DATA = {
       "Set up Docker Buildx"
      ],
      "lines": [
-      130,
-      135
+      137,
+      142
      ]
     },
     {
@@ -784,7 +784,7 @@ const DATA = {
       "Build functions and templates"
      ],
      "lines": [
-      138
+      145
      ]
     },
     {
@@ -794,7 +794,7 @@ const DATA = {
       "Build images"
      ],
      "lines": [
-      144
+      151
      ]
     },
     {
@@ -805,8 +805,8 @@ const DATA = {
       "Package the helper functions"
      ],
      "lines": [
-      150,
-      159
+      157,
+      166
      ]
     }
    ]
@@ -815,7 +815,7 @@ const DATA = {
    "file": "deploy.yml",
    "job": "deploy",
    "name": "Deploy: front checks",
-   "meta": "ubuntu-latest, 60 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write",
+   "meta": "ubuntu-latest, 90 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write",
    "summary": "Composite action front-checks: branch, configuration names, OIDC credentials, account check and the read-only checks of aws/scripts/front_checks.py.",
    "tasks": [
     {
@@ -825,7 +825,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      176
+      183
      ]
     },
     {
@@ -835,7 +835,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      176
+      183
      ]
     },
     {
@@ -845,7 +845,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      176
+      183
      ]
     },
     {
@@ -855,17 +855,17 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      176
+      183
      ]
     },
     {
      "t": "Read-only front checks",
-     "do": "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
+     "do": "Permissions boundary exists, certificate ISSUED, Cognito values present, SAM artifacts bucket in this account, mustNotExist names free, dev: not within 75 minutes (100 with terraform) before the NAT off time; prod: FinOps budget record, nested policy rehearsal and, after 2027-03-31, a web ACL.",
      "steps": [
       "Front checks"
      ],
      "lines": [
-      176
+      183
      ]
     }
    ]
@@ -874,19 +874,21 @@ const DATA = {
    "file": "deploy.yml",
    "job": "deploy",
    "name": "Deploy: roots, smoke test",
-   "meta": "ubuntu-latest, 60 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write",
+   "meta": "ubuntu-latest, 90 min, GitHub environment dev or prod, concurrency iac-<env> (never cancelled; shared with Destroy DEV), id-token: write",
    "summary": "aws/scripts/cfn_deploy.py deploy, then the smoke test and, in dev, the rehearsal of the prod nested stack policies. Nothing prints an identifier.",
    "tasks": [
     {
      "t": "Foundation change set",
-     "do": "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time; a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
+     "do": "Packages the foundation root, creates one change set with its nested stacks, checks the nested templates and the change set guard, then executes it; an empty change set is skipped. With IAC_TOOL=terraform (dev): plan, check and apply of the saved plan, one unit at a time (the database, rotation and cache units only with DATA_STORE=postgres); a delete, a replacement or a forget stops the run, and review-only plans every unit and applies nothing.",
      "steps": [
       "Deploy",
+      "Terraform: units of the data store",
       "Terraform foundation units"
      ],
      "lines": [
-      195,
-      212
+      202,
+      220,
+      235
      ]
     },
     {
@@ -896,21 +898,23 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      195
+      202
      ]
     },
     {
      "t": "NAT on",
-     "do": "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway. With terraform, the application secret first gets its value when it has none.",
+     "do": "Invokes the scheduler function with action on and waits until every private subnet routes to an available NAT gateway. With terraform, the credentials are renewed and, with postgres, the application secret first gets its value when it has none.",
      "steps": [
       "Deploy",
+      "Terraform: renew the credentials",
       "First value of the application secret",
       "NAT on, image push and migration"
      ],
      "lines": [
-      195,
-      227,
-      238
+      202,
+      248,
+      259,
+      270
      ]
     },
     {
@@ -920,29 +924,33 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      195
+      202
      ]
     },
     {
      "t": "Run the migration",
-     "do": "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy.",
+     "do": "Runs the migrate task and waits; prints only the exit code and the stop reason; a non-zero exit stops the deploy. With terraform only with postgres, followed by the rotation schedule of the application secret.",
      "steps": [
-      "Deploy"
+      "Deploy",
+      "Terraform: rotation schedule after the migration"
      ],
      "lines": [
-      195
+      202,
+      277
      ]
     },
     {
      "t": "App change set",
-     "do": "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services and ingestion, with the same plan check.",
+     "do": "App root change set with the masked foundation outputs as typed parameters, guard, execute. With terraform: the units edge, services, ingestion and alarms, with the same plan check, then a proof: the services are stable on the new task definitions and one uploaded row is ingested by the new revision.",
      "steps": [
       "Deploy",
-      "Terraform app units"
+      "Terraform app units",
+      "Terraform: proof of the deployment"
      ],
      "lines": [
-      195,
-      245
+      202,
+      289,
+      304
      ]
     },
     {
@@ -952,7 +960,7 @@ const DATA = {
       "Deploy"
      ],
      "lines": [
-      195
+      202
      ]
     },
     {
@@ -963,7 +971,7 @@ const DATA = {
      ],
      "if": "mode is deploy",
      "lines": [
-      259
+      356
      ]
     },
     {
@@ -974,7 +982,7 @@ const DATA = {
      ],
      "if": "environment is dev and mode is deploy",
      "lines": [
-      271
+      368
      ]
     }
    ]
@@ -993,7 +1001,7 @@ const DATA = {
       "Reject an unsupported IaC selector"
      ],
      "lines": [
-      51
+      68
      ]
     },
     {
@@ -1003,17 +1011,17 @@ const DATA = {
       "Checkout Repository"
      ],
      "lines": [
-      58
+      77
      ]
     },
     {
      "t": "Validate the request",
-     "do": "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm.",
+     "do": "Only from develop; mode plan or destroy; destroy needs the repository name typed in confirm. Scope unused-store needs DATA_STORE=dynamodb and, to destroy, auth_check_passed.",
      "steps": [
       "Validate the request"
      ],
      "lines": [
-      61
+      80
      ]
     },
     {
@@ -1025,9 +1033,9 @@ const DATA = {
       "Setup Terraform and Terragrunt"
      ],
      "lines": [
-      81,
-      87,
-      93
+      116,
+      122,
+      128
      ]
     },
     {
@@ -1037,7 +1045,7 @@ const DATA = {
       "Front checks"
      ],
      "lines": [
-      102
+      137
      ]
     }
    ]
@@ -1056,7 +1064,7 @@ const DATA = {
       "Plan or destroy"
      ],
      "lines": [
-      115
+      150
      ]
     },
     {
@@ -1067,7 +1075,7 @@ const DATA = {
      ],
      "if": "mode is plan",
      "lines": [
-      115
+      150
      ]
     },
     {
@@ -1078,7 +1086,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      115
+      150
      ]
     },
     {
@@ -1089,7 +1097,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      115
+      150
      ]
     },
     {
@@ -1100,7 +1108,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      115
+      150
      ]
     },
     {
@@ -1111,7 +1119,7 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      115
+      150
      ]
     },
     {
@@ -1122,16 +1130,17 @@ const DATA = {
      ],
      "if": "mode is destroy",
      "lines": [
-      115
+      150
      ]
     },
     {
      "t": "Terraform path",
-     "do": "Only with IAC_TOOL=terraform, instead of the tasks above: NAT off, destroy plans that may only delete, units in reverse order in two halves with renewed credentials, task definitions deregistered, pending secrets freed. Mode plan only lists.",
+     "do": "Only with IAC_TOOL=terraform, instead of the tasks above: NAT off, destroy plans that may only delete, units in reverse order in two halves with renewed credentials, task definitions deregistered, pending secrets freed; the history table and its key are kept. Scope unused-store removes only the PostgreSQL units, after checking that nothing uses them. Mode plan only lists.",
      "steps": [
       "Terraform: placeholder inputs of the destroy plans",
       "Terraform: read the outputs for the NAT switch",
       "Terraform: front check and NAT off",
+      "Terraform: check that nothing uses PostgreSQL",
       "Terraform: renew the credentials for the first units",
       "Terraform: plan or destroy the first units",
       "Terraform: renew the credentials for the last units",
@@ -1141,26 +1150,27 @@ const DATA = {
      ],
      "if": "IAC_TOOL is terraform",
      "lines": [
-      129,
-      141,
-      150,
-      158,
-      168,
-      178,
-      188,
-      198,
-      208
+      164,
+      176,
+      185,
+      193,
+      202,
+      212,
+      222,
+      232,
+      242,
+      252
      ]
     },
     {
      "t": "Nothing left behind",
-     "do": "post_destroy_check.py: NAT gateways, Elastic IPs and every resource tagged with the repository name, up to 4 passes 60 s apart; exit 1 when something is left.",
+     "do": "post_destroy_check.py: NAT gateways, Elastic IPs and every resource tagged with the repository name, up to 4 passes 60 s apart; the history table and its key are labelled as kept; exit 1 when something is left.",
      "steps": [
       "Verify nothing is left behind"
      ],
-     "if": "mode is destroy",
+     "if": "mode is destroy and scope is environment",
      "lines": [
-      217
+      264
      ]
     }
    ]

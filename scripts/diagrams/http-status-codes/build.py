@@ -52,7 +52,7 @@ TEMPLATES = CFN / "templates"
 CORE = REPO / "aws" / "src" / "backend" / "calculator_core" / "src" / "calculator_core"
 CORE_REL = "aws/src/backend/calculator_core/src/calculator_core"
 PAGE = REPO / "docs" / "http-status-codes-flow-animation.html"
-AS_OF = "2026-12-18"
+AS_OF = "2026-12-23"
 SOURCES = (
     "aws/src/backend/calculator_core (adapters/inbound, application, domain, adapters/outbound, config), "
     "aws/cloudformation/templates (edge, services, alarms, cache, database, rotation, security, root-app, stacks.json), "
@@ -82,6 +82,7 @@ REQUEST_PATH = (
     "application/use_cases/calculate.py",
     "application/use_cases/read_history.py",
     "adapters/outbound/postgres_repository.py",
+    "adapters/outbound/dynamodb_repository.py",
     "adapters/outbound/secrets_manager_credentials.py",
     "adapters/outbound/redis_cache.py",
 )

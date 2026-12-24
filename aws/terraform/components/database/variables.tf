@@ -112,3 +112,23 @@ variable "log_retention_days" {
   type        = number
   description = "Retention of the engine log groups in days."
 }
+
+variable "alert_topic_arn" {
+  type        = string
+  description = "Alerts topic, the action of every alarm."
+}
+
+variable "db_free_storage_bytes" {
+  type        = number
+  description = "Free database storage in bytes below which the alarm is raised."
+}
+
+variable "db_connections" {
+  type        = number
+  description = "Database connections above which the alarm is raised."
+}
+
+variable "db_cpu_percent" {
+  type        = number
+  description = "Average database CPU percent that raises the alarm."
+}

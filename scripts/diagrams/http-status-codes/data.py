@@ -284,7 +284,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "elasticache-for-redis",
         "title": "Redis cache",
         "sub": "TLS, fail-open",
-        "detail": "[[redis_name]] (cache.yaml). Results for [[cache_ttl]] s per operation and operands. Every call has a [[redis_timeout_ms]] ms timeout and any error is only a warning: the cache never decides a status code.",
+        "detail": "[[redis_name]] (cache.yaml). Results for [[cache_ttl]] s per operation and operands. Every call has a [[redis_timeout_ms]] ms timeout and any error is only a warning: the cache never decides a status code. With the DynamoDB store (Terraform, dev) there is no Redis: X-Cache is BYPASS.",
         "res": ("nested/cache.yaml", ["ReplicationGroup"]),
     },
     "rds": {
@@ -295,7 +295,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "rds",
         "title": "PostgreSQL",
         "sub": "RDS, TLS 5432",
-        "detail": "[[rds_name]] (database.yaml). Every calculation is inserted before the answer; history reads it. A pooled connection is awaited at most [[pool_timeout]] s; a new one gives up after [[db_connect_timeout]] s.",
+        "detail": "[[rds_name]] (database.yaml). Every calculation is inserted before the answer; history reads it. A pooled connection is awaited at most [[pool_timeout]] s; a new one gives up after [[db_connect_timeout]] s. With DATA_STORE=dynamodb (Terraform, dev) a DynamoDB table replaces it, with no app secret.",
         "res": ("nested/database.yaml", ["DbInstanceDev", "DbInstanceProd"]),
     },
     "sm": {
@@ -633,8 +633,8 @@ APP_ERRORS: dict[str, dict[str, Any]] = {
         "scene": ("badinput", 6),
     },
     "INTERNAL_ERROR": {
-        "when": "The row cannot be saved or the history cannot be read (database down or unreachable, password refused, no pooled connection within [[pool_timeout]] s, secret unreadable), or any other unexpected exception.",
-        "cause": "Database stopped, restarting or full; a rotation that left the secret and the user out of step; the secret or the database blocked by a policy or a security group change.",
+        "when": "The row cannot be saved or the history cannot be read (database down or unreachable, password refused, no pooled connection within [[pool_timeout]] s, secret unreadable; with the DynamoDB store, a table call that fails or stays throttled after the retries), or any other unexpected exception.",
+        "cause": "Database stopped, restarting or full; a rotation that left the secret and the user out of step; the secret or the database blocked by a policy or a security group change; with DynamoDB, a task role or table key permission missing.",
         "scene": ("dberror", 3),
     },
 }
@@ -1689,7 +1689,7 @@ SCENES: list[dict[str, Any]] = [
             },
             {
                 "title": "The insert fails",
-                "text": "The database is down or refuses the user, or no pooled connection is free within [[pool_timeout]] s (a new connection waits up to [[db_connect_timeout]] s and reads the app secret first). The repository raises 'The calculation could not be saved.'; for history, 'The history could not be read.'.",
+                "text": "The database is down or refuses the user, or no pooled connection is free within [[pool_timeout]] s (a new connection waits up to [[db_connect_timeout]] s and reads the app secret first). The repository raises 'The calculation could not be saved.'; for history, 'The history could not be read.'. With the DynamoDB store the failed table call raises the same messages.",
                 "flow": ["app-sm", "!app-rds"],
                 "nodes": {"rds": {"mode": "down", "badge": "DOWN", "bk": "bad"}},
                 "decide": ["app", "500", "bad"],

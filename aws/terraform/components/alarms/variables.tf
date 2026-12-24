@@ -38,11 +38,6 @@ variable "listener_arn" {
   description = "ARN of the HTTPS listener of the load balancer."
 }
 
-variable "db_instance_identifier" {
-  type        = string
-  description = "Identifier of the database instance."
-}
-
 variable "ingest_rule_arn" {
   type        = string
   description = "ARN of the ingest rule."
@@ -68,17 +63,22 @@ variable "target_5xx_count" {
   description = "Target 5XX responses in 5 minutes above which the alarm is raised."
 }
 
-variable "db_free_storage_bytes" {
-  type        = number
-  description = "Free database storage in bytes below which the alarm is raised."
+variable "history_table_name" {
+  type        = string
+  description = "Name of the history table (throttle alarms)."
 }
 
-variable "db_connections" {
-  type        = number
-  description = "Database connections above which the alarm is raised."
+variable "mute_schedule" {
+  type        = string
+  description = "Cron expression (five fields) that starts the night mute of the alarm actions."
 }
 
-variable "db_cpu_percent" {
-  type        = number
-  description = "Average database CPU percent that raises the alarm."
+variable "mute_duration" {
+  type        = string
+  description = "Length of the night mute (ISO 8601 duration)."
+}
+
+variable "time_zone" {
+  type        = string
+  description = "Time zone of the mute schedule."
 }

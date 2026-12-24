@@ -4,6 +4,10 @@ from dataclasses import dataclass
 
 import boto3
 
+from calculator_core.adapters.outbound.dynamodb_repository import (
+    CLIENT_CONFIG,
+    DynamoDbCalculationRepository,
+)
 from calculator_core.adapters.outbound.in_memory_cache import InMemoryCalculationCache
 from calculator_core.adapters.outbound.in_memory_repository import InMemoryCalculationRepository
 from calculator_core.adapters.outbound.postgres_repository import (
@@ -21,7 +25,7 @@ from calculator_core.application.ports.calculation_repository import Calculation
 from calculator_core.application.ports.error_notifier import ErrorNotifier
 from calculator_core.application.use_cases.calculate import Calculate
 from calculator_core.application.use_cases.read_history import ReadHistory
-from calculator_core.config.settings import Settings
+from calculator_core.config.settings import DYNAMODB, Settings
 
 
 @dataclass(frozen=True)
@@ -62,9 +66,12 @@ def _cache_adapter(settings: Settings) -> CalculationCache | None:
 def _outbound_adapters(settings: Settings) -> tuple[CalculationRepository, ErrorNotifier]:
     if settings.is_local:
         return InMemoryCalculationRepository(), LogErrorNotifier()
+    notifier = SnsErrorNotifier(boto3.client("sns"), settings.alert_topic_arn)
+    if settings.data_store == DYNAMODB:
+        client = boto3.client("dynamodb", config=CLIENT_CONFIG)
+        return DynamoDbCalculationRepository(client, settings.history_table_name), notifier
     provider = SecretsManagerCredentialsProvider(
         settings.app_secret_arn, boto3.client("secretsmanager")
     )
     pool = create_pool(settings.db_host, settings.db_port, settings.db_name, provider)
-    notifier = SnsErrorNotifier(boto3.client("sns"), settings.alert_topic_arn)
     return PostgresCalculationRepository(pool), notifier

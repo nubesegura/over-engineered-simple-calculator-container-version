@@ -2,6 +2,7 @@ from decimal import Decimal
 
 import pytest
 
+from calculator_core.adapters.outbound.dynamodb_repository import DynamoDbCalculationRepository
 from calculator_core.adapters.outbound.in_memory_repository import InMemoryCalculationRepository
 from calculator_core.application.use_cases.calculate import CalculateCommand
 from calculator_core.application.use_cases.read_history import ReadHistoryQuery
@@ -96,6 +97,50 @@ def test_redis_settings_default_and_custom() -> None:
     assert settings_custom.redis_host == "cache.internal"
     assert settings_custom.redis_port == 6380
     assert settings_custom.redis_tls is False
+
+
+DYNAMODB = {
+    "ENVIRONMENT": "dev",
+    "DATA_STORE": "dynamodb",
+    "HISTORY_TABLE_NAME": "history",
+    "SERVICE_NAME": "calc-add",
+    "ALERT_TOPIC_ARN": FULL["ALERT_TOPIC_ARN"],
+    "CORS_ALLOWED_ORIGIN": FULL["CORS_ALLOWED_ORIGIN"],
+}
+
+
+@pytest.mark.parametrize("missing", [name for name in DYNAMODB if name != "DATA_STORE"])
+def test_dynamodb_requires_its_own_variables(missing: str) -> None:
+    env = {name: value for name, value in DYNAMODB.items() if name != missing}
+
+    with pytest.raises(SettingsError, match=missing):
+        load_settings(env)
+
+
+def test_dynamodb_wires_the_table_without_a_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-2")
+    # Variables of the other store are ignored, even when invalid.
+    settings = load_settings({**DYNAMODB, "REDIS_HOST": "cache.internal", "DB_PORT": "abc"})
+
+    container = build_container(settings)
+
+    assert isinstance(container.repository, DynamoDbCalculationRepository)
+    assert container.cache is None
+
+
+@pytest.mark.parametrize("store", [{}, {"DATA_STORE": ""}, {"DATA_STORE": "postgres"}])
+def test_postgres_is_the_default_store(store: dict[str, str]) -> None:
+    settings = load_settings({**FULL, **store, "HISTORY_TABLE_NAME": "ignored"})
+
+    assert (settings.data_store, settings.history_table_name) == ("postgres", "")
+
+
+@pytest.mark.parametrize("environment", ["local", "dev"])
+def test_unknown_data_store_stops_the_start(environment: str) -> None:
+    env = {**FULL, "ENVIRONMENT": environment, "DATA_STORE": "mysql"}
+
+    with pytest.raises(SettingsError, match="DATA_STORE must be one of: postgres, dynamodb"):
+        load_settings(env)
 
 
 def test_invalid_redis_port_raises_settings_error() -> None:

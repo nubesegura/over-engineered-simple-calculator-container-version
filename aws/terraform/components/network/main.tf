@@ -1,4 +1,4 @@
-# VPC, subnets, route tables, S3 endpoint, NAT Elastic IP, default security group with no rules and the four workload
+# VPC, subnets, route tables, S3 and DynamoDB endpoints, NAT Elastic IP, default security group with no rules and the four workload
 # security groups. The private default route and the NAT gateway belong to the NAT scheduler function, not to the state.
 # No flow logs: prod only, and this path is dev only.
 module "vpc" {
@@ -10,6 +10,19 @@ module "vpc" {
   descriptor     = "ecs"
   cidr_block     = var.vpc_cidr
   create_nat_eip = true
+}
+
+data "aws_region" "current" {}
+
+# Free gateway endpoint of the history table on the private table only, with the default endpoint policy: the task roles
+# limit the actions and the table. The S3 endpoint comes from the vpc block.
+resource "aws_vpc_endpoint" "dynamodb" {
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${data.aws_region.current.region}.dynamodb"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [module.vpc.private_route_table_id]
+
+  tags = { Name = "vpce-${var.region_code}-${var.context}-ecs-dynamodb-${var.env_type}" }
 }
 
 module "sg_alb" {

@@ -7,6 +7,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
+from calculator_core.adapters.outbound.dynamodb_repository import DynamoDbCalculationRepository
 from calculator_core.adapters.outbound.s3_object_store import CLIENT_CONFIG
 from calculator_core.application.ports.error_notifier import InternalErrorReport
 from calculator_core.application.ports.object_store import ObjectNotFoundError
@@ -14,7 +15,7 @@ from calculator_core.config import ingest_job
 from calculator_core.config.container import Container, build_container
 from calculator_core.config.observability import JsonFormatter
 from calculator_core.config.settings import SettingsError, load_ingest_settings, load_settings
-from tests.fakes import FailingRepository, InMemoryObjectStore
+from tests.fakes import FailingRepository, InMemoryObjectStore, history_table
 
 HEADER = "operation,operand_a,operand_b,occurred_at\n"
 GOOD = HEADER + "add,1,2,2026-10-01T10:00:00Z\nbad,1,2,2026-10-01T10:00:00Z\n"
@@ -211,3 +212,25 @@ def test_main_exits_non_zero_on_bad_configuration_and_on_s3_errors(
     monkeypatch.setenv("INGEST_KEY", KEY)
     monkeypatch.setenv("INGEST_BUCKET", "no-such-bucket-here")
     assert ingest_job.main() == 1  # reading from a missing bucket is an infrastructure error
+
+
+def test_main_ingests_into_dynamodb(s3_env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in {
+        "ENVIRONMENT": "dev",
+        "DATA_STORE": "dynamodb",
+        "HISTORY_TABLE_NAME": "history",
+        "SERVICE_NAME": "ingest",
+        "ALERT_TOPIC_ARN": "arn:aws:sns:us-east-2:000000000000:alerts",
+        "CORS_ALLOWED_ORIGIN": "https://app.example.test",
+        "INGEST_KEY": KEY,
+    }.items():
+        monkeypatch.setenv(name, value)
+    dynamodb = boto3.client("dynamodb")
+    dynamodb.create_table(**history_table("history"))
+    # The same file twice stores its valid row once.
+    for _ in range(2):
+        s3_env.put_object(Bucket=BUCKET, Key=KEY, Body=GOOD.encode())
+        assert ingest_job.main() == 0
+
+    repository = DynamoDbCalculationRepository(dynamodb, "history")
+    assert len(repository.list_after(10, None)) == 1
