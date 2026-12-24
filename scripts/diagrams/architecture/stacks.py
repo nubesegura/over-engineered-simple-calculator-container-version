@@ -1,11 +1,11 @@
 # ruff: noqa: E501 - page text: each sentence stays on one line so a change shows as one line in a diff
 """Stacks scenes and the "Stacks and resources" table.
 
-build.py reads aws/cloudformation/templates/stacks.json (two roots, foundation then app, each with nested stacks in
+build.py reads aws/cloudformation/templates/stacks.json (the roots with their nested stacks in
 deploy order) and every template: each resource of a nested template must have exactly one entry in RESOURCES (its
 plain purpose and the node where the page shows it). The links drawn between nested stacks are read from the root
 templates (a nested stack parameter set from another nested stack output), not from this file. The nested stack
-resources of the two roots are described from UNITS.
+resources of the roots are described from UNITS.
 """
 
 from typing import Any
@@ -19,7 +19,7 @@ UNITS: dict[str, dict[str, Any]] = {
     },
     "network": {
         "pos": (1, 0),
-        "desc": "VPC, two public and two private subnets, routes, the S3 gateway endpoint, the NAT Elastic IP and the four security groups (load balancer, services, jobs, database); flow logs in prod.",
+        "desc": "VPC, two public and two private subnets, routes, the S3 and DynamoDB gateway endpoints, the NAT Elastic IP and the four security groups (load balancer, services, jobs, database); flow logs in prod.",
     },
     "scheduler": {
         "pos": (2, 0),
@@ -34,19 +34,23 @@ UNITS: dict[str, dict[str, Any]] = {
         "desc": "The ingestion bucket (one logical resource per environment type) and its policy: the only bucket of this repository.",
     },
     "database": {
-        "pos": (5, 0),
-        "desc": "PostgreSQL instance (one logical resource per environment type), its subnet and parameter groups, the engine log groups in prod and the rotation of the master secret.",
+        "pos": (1, 0),
+        "desc": "PostgreSQL instance (one logical resource per environment type), its subnet and parameter groups, the engine log groups in prod, the rotation of the master secret and the three database alarms.",
     },
     "rotation": {
-        "pos": (6, 0),
+        "pos": (2, 0),
         "desc": "SAM: the application secret, the function that rotates it every 3 days, its alarm and the rotation failed rule.",
     },
     "cluster": {
         "pos": (1, 1),
-        "desc": "The ECS cluster, the migrate task definition with its roles and log group, and the policy of the master secret.",
+        "desc": "The ECS cluster.",
+    },
+    "migration": {
+        "pos": (3, 1),
+        "desc": "The migrate task definition with its roles and log group, and the policy of the master secret.",
     },
     "cache": {
-        "pos": (2, 1),
+        "pos": (4, 0),
         "desc": "ElastiCache Redis for the calculation cache, with its subnet group, its security group and the services egress rule to it.",
     },
     "edge": {
@@ -63,17 +67,50 @@ UNITS: dict[str, dict[str, Any]] = {
     },
     "alarms": {
         "pos": (4, 0),
-        "desc": "21 CloudWatch alarms: CPU, memory and healthy hosts per service, load balancer and target 5XX, three database alarms and failed ingest invocations.",
+        "desc": "20 CloudWatch alarms: CPU, memory and healthy hosts per service, load balancer and target 5XX, history table throttles (dev) and failed ingest invocations.",
+    },
+    "nightstop": {
+        "pos": (4, 1),
+        "desc": "Dev only: the schedules that set the five services to 0 tasks at night and back in the morning, their role and the alarm mute rule.",
     },
 }
 
-# The two roots: position of the root node in its scene, tab, scene text and the steps (units in deploy order).
+# Every root (history has no nested stack: its own resources are the nodes of its scene): position of the root node in its scene, tab, scene text and the steps (units in deploy order).
 ROOTS: dict[str, dict[str, Any]] = {
+    "history": {
+        "pos": (0, 0),
+        "tab": "10. History stack",
+        "desc": "The first root stack of dev, absent in prod: the history table of the DynamoDB store, its key and alias. No nested stack; the resources stay when everything else is destroyed.",
+        "root": "The first root stack of dev: table, key and alias, deployed in both data stores. No workflow deletes it, and its resources are retained if the stack is deleted. Its outputs (table name and ARN, key ARN) are passed to the app root.",
+        "resources": {
+            "HistoryKey": ((1, 0), "key"),
+            "HistoryKeyAlias": ((2, 0), "alias"),
+            "HistoryTable": ((3, 0), "table"),
+        },
+        "steps": [
+            {
+                "units": ["HistoryKey"],
+                "title": "key first",
+                "text": "The customer managed key of the table only, with yearly rotation.",
+            },
+            {"units": ["HistoryKeyAlias"], "title": "alias", "text": "The alias names the key."},
+            {
+                "units": ["HistoryTable"],
+                "title": "table last",
+                "text": "The table is created last: its deletion protection would block the rollback of a creation that failed after it.",
+            },
+            {
+                "units": "all",
+                "title": "The whole history root",
+                "text": "stk-useast2-oecalc-ecs-history-<env>, dev only. The deploy stops if the Terraform path owns the table; moving it between tools is a manual procedure.",
+            },
+        ],
+    },
     "foundation": {
         "pos": (0, 1),
-        "tab": "8. Foundation stacks",
-        "desc": "The first root stack of an environment and its nine nested stacks, in deploy order. The dashed lines are the nested stack outputs that the root passes as parameters to a later nested stack; the table below lists every resource.",
-        "root": "The first root stack: nine nested stacks in deploy order. Its outputs (network, key, topic, queue, repositories, database, secret, cache, bucket, cluster) are read by the deploy script, masked and passed to the app root as typed parameters. Stack policy and termination protection in prod.",
+        "tab": "11. Foundation stacks",
+        "desc": "The foundation root stack (second in dev, first in prod) and its six nested stacks, in deploy order. The dashed lines are the nested stack outputs that the root passes as parameters to a later nested stack; the table below lists every resource.",
+        "root": "The foundation root stack: six nested stacks in deploy order. Its outputs (network, key, topic, queue, repositories, bucket, cluster) are read by the deploy script, masked and passed to the app root as typed parameters. Stack policy and termination protection in prod.",
         "steps": [
             {
                 "units": ["security"],
@@ -83,7 +120,7 @@ ROOTS: dict[str, dict[str, Any]] = {
             {
                 "units": ["network"],
                 "title": "network",
-                "text": "VPC, subnets, routes, the S3 endpoint, the NAT Elastic IP and the security groups. The NAT gateway itself is in no stack.",
+                "text": "VPC, subnets, routes, the S3 and DynamoDB endpoints, the NAT Elastic IP and the security groups. The NAT gateway itself is in no stack.",
             },
             {
                 "units": ["scheduler", "registry", "storage"],
@@ -91,28 +128,53 @@ ROOTS: dict[str, dict[str, Any]] = {
                 "text": "The NAT scheduler (SAM), the seven image repositories and the ingestion bucket. They need only the key and the network.",
             },
             {
-                "units": ["database", "rotation"],
-                "title": "database, then rotation",
-                "text": "The database stack gives the endpoint and the master secret; rotation adds the application secret and its rotation function.",
-            },
-            {
-                "units": ["cluster", "cache"],
-                "title": "cluster and cache",
-                "text": "The cluster and the migrate task definition, which needs the repositories, the database and both secrets; then the Redis cache.",
+                "units": ["cluster"],
+                "title": "cluster",
+                "text": "The ECS cluster that the services and the one-off tasks run in.",
             },
             {
                 "units": "all",
                 "title": "The whole foundation",
-                "text": "One root stack, stk-useast2-oecalc-ecs-foundation-<env>, with nine nested stacks named by CloudFormation after the root. Then the deploy script locks the default security group, turns the NAT on, pushes the images and runs the migrate task: none of that is a stack.",
+                "text": "One root stack, stk-useast2-oecalc-ecs-foundation-<env>, with six nested stacks named by CloudFormation after the root. Then the deploy script locks the default security group, turns the NAT on and pushes the images: none of that is a stack.",
+            },
+        ],
+    },
+    "postgres": {
+        "pos": (1, 1),
+        "tab": "12. Postgres stacks",
+        "desc": "The root stack of PostgreSQL and Redis, absent with DATA_STORE=dynamodb, deployed after the foundation, and its four nested stacks. Its parameters are the masked outputs of the foundation root; the dashed lines are the nested stack outputs passed inside the root.",
+        "root": "The root stack of the postgres data store: database, rotation, migration and cache. Its outputs (database, secret, cache, migrate task definition) are read by the deploy script. Stack policy and termination protection in prod.",
+        "input": "The masked outputs of the foundation root, read by aws/scripts/cfn_deploy.py and passed as typed parameters (no exports, no ImportValue).",
+        "steps": [
+            {
+                "units": ["database"],
+                "title": "database first",
+                "text": "The database stack gives the endpoint and the master secret, and holds the three database alarms.",
+            },
+            {
+                "units": ["rotation"],
+                "title": "rotation",
+                "text": "The application secret and its rotation function.",
+            },
+            {
+                "units": ["migration", "cache"],
+                "title": "migration and cache",
+                "text": "The migrate task definition, which needs the repository, the database and both secrets; then the Redis cache.",
+            },
+            {
+                "units": "all",
+                "title": "The whole postgres root",
+                "text": "One root stack, stk-useast2-oecalc-ecs-postgres-<env>, with four nested stacks. Then the deploy script runs the migrate task.",
             },
         ],
     },
     "app": {
         "pos": (1, 1),
-        "tab": "9. App stacks",
-        "desc": "The second root stack, deployed after the migration, and its four nested stacks. Its parameters are the masked outputs of the foundation root; the dashed lines are the nested stack outputs passed inside the root.",
-        "root": "The second root stack: edge, services, ingestion and alarms. Its parameters are the foundation outputs, the image tag of the release and the Cognito values of the GitHub environment. Output: the load balancer DNS name, read by the smoke test.",
-        "input": "The masked outputs of the foundation root, read by aws/scripts/cfn_deploy.py and passed as typed parameters (no exports, no ImportValue).",
+        "tab": "13. App stacks",
+        "desc": "The last root stack, deployed after the migration, and its five nested stacks (night stop in dev only). Its parameters are the masked outputs of the other roots; the dashed lines are the nested stack outputs passed inside the root.",
+        "root": "The last root stack: edge, services, ingestion, alarms and, in dev, night stop. Its parameters are the foundation outputs, those of the chosen store (postgres or history), the image tag of the release and the Cognito values of the GitHub environment. Output: the load balancer DNS name, read by the smoke test.",
+        "input_sub": "other roots",
+        "input": "The masked outputs of the foundation, postgres and history roots, read by aws/scripts/cfn_deploy.py and passed as typed parameters (no exports, no ImportValue).",
         "steps": [
             {
                 "units": ["edge"],
@@ -122,22 +184,27 @@ ROOTS: dict[str, dict[str, Any]] = {
             {
                 "units": ["services"],
                 "title": "services",
-                "text": "The five services: subnets and groups, repositories, database, secret, key, topic, cluster and cache come from the foundation; the target groups from edge.",
+                "text": "The five services: subnets and groups, repositories, key, topic and cluster come from the foundation; database, secret and cache from the postgres root (or the table from the history root with dynamodb); the target groups from edge.",
             },
             {
                 "units": ["ingestion"],
                 "title": "ingestion",
-                "text": "The ingest task definition and the two EventBridge rules; it needs only foundation values.",
+                "text": "The ingest task definition and the two EventBridge rules; it needs only values of the other roots.",
             },
             {
                 "units": ["alarms"],
-                "title": "alarms last",
+                "title": "alarms",
                 "text": "The alarms name the services, the target groups, the load balancer and the ingest rule, so they come last.",
+            },
+            {
+                "units": ["nightstop"],
+                "title": "night stop last (dev)",
+                "text": "The schedules name the services and the mute rule names the alarms, so this stack comes after both.",
             },
             {
                 "units": "all",
                 "title": "The whole app",
-                "text": "One root stack, stk-useast2-oecalc-ecs-app-<env>, with four nested stacks. Destroy DEV deletes this root first, then the foundation root. List one with aws cloudformation list-stack-resources --stack-name <name>; the table below lists every resource.",
+                "text": "One root stack, stk-useast2-oecalc-ecs-app-<env>, with five nested stacks in dev and four in prod. Destroy DEV deletes this root first, then the postgres root, then the foundation root. List one with aws cloudformation list-stack-resources --stack-name <name>; the table below lists every resource.",
             },
         ],
     },
@@ -164,11 +231,11 @@ def _services() -> dict[str, tuple[str, str]]:
             n,
         )
         out[f"TaskRole{s}"] = (
-            f"Role of the {low} code at run time (inline policy): read the application secret, publish alerts, the key only through Secrets Manager and SNS.",
+            f"Role of the {low} code at run time (inline policy): read the application secret (postgres) or one history table action (dynamodb), publish alerts, keys only through their services.",
             n,
         )
         out[f"TaskDefinition{s}"] = (
-            f"Task definition of {low}: arm64, 0.25 vCPU, 0.5 GB, read-only root, image tag of the release, port 8443; database, cache, topic and secret ARN as environment variables.",
+            f"Task definition of {low}: arm64, 0.25 vCPU, 0.5 GB, read-only root, image tag of the release, port 8443; topic and the settings of the data store (database, cache and secret ARN, or the table name) as environment variables.",
             n,
         )
         out[f"Service{s}"] = (
@@ -194,6 +261,24 @@ def _alarms() -> dict[str, tuple[str, str]]:
             f"The {low} target group has no healthy target for 3 minutes (missing data counts as breaching).",
             "h_hh",
         )
+    return out
+
+
+def _night_stop() -> dict[str, tuple[str, str]]:
+    out: dict[str, tuple[str, str]] = {
+        "ScheduleRole": (
+            "Role of the night schedules (inline policy): set the desired count of the five services, send failures to the dead-letter queue.",
+            "",
+        ),
+        "NightMuteRule": (
+            "Silences the alarm actions of the healthy hosts and load balancer 5XX alarms while the services are stopped.",
+            "",
+        ),
+    }
+    for s in SVCS:
+        low = _low(s)
+        out[f"StopSchedule{s}"] = (f"Sets the {low} service to 0 tasks at night.", "")
+        out[f"StartSchedule{s}"] = (f"Starts the {low} service again in the morning.", "")
     return out
 
 
@@ -305,6 +390,10 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
             "S3 gateway endpoint: ingestion files and image layers without NAT traffic.",
             "i_vpce",
         ),
+        "DynamoDbEndpoint": (
+            "DynamoDB gateway endpoint on the private route table: history table traffic without the NAT gateway.",
+            "",
+        ),
         "NatEip": (
             "Fixed Elastic IP that the scheduler function gives the NAT gateway every morning.",
             "o_nat",
@@ -403,6 +492,9 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
             "Managed rotation of the master secret created by RDS, every 3 days.",
             "o_sm",
         ),
+        "DbFreeStorageAlarm": ("Database free storage under 2 GiB.", "f_dba"),
+        "DbConnectionsAlarm": ("More than 60 database connections.", "f_dba"),
+        "DbCpuAlarm": ("Database CPU above 80 percent for 15 minutes.", "f_dba"),
     },
     "rotation": {
         "AppSecretDev": (
@@ -442,6 +534,8 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
     },
     "cluster": {
         "Cluster": ("The ECS cluster (Fargate); Container Insights in prod.", "zone:ecs"),
+    },
+    "migration": {
         "MigrateLogGroup": ("Log group of the migrate task.", "g_mig"),
         "MigrateExecRole": (
             "Execution role of the migrate task (inline policy): pull the migration image, write the logs.",
@@ -474,7 +568,7 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
     },
     "edge": {
         "LoadBalancer": (
-            "The internet-facing load balancer in the public subnets, invalid headers dropped, strictest desync mitigation; access logs only when an add-ons log bucket is named (off today).",
+            "The internet-facing load balancer in the public subnets, invalid headers dropped, strictest desync mitigation; access logs to the log bucket of the account add-ons.",
             "q_alb",
         ),
         "HttpsListener": (
@@ -531,9 +625,20 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
             "f_a5",
         ),
         "Target5xxAlarm": ("The services returned more than 5 responses 5XX in 5 minutes.", "f_t5"),
-        "DbFreeStorageAlarm": ("Database free storage under 2 GiB.", "f_dba"),
-        "DbConnectionsAlarm": ("More than 60 database connections.", "f_dba"),
-        "DbCpuAlarm": ("Database CPU above 80 percent for 15 minutes.", "f_dba"),
+        "HistoryReadThrottlesAlarm": ("Read requests of the history table were throttled.", ""),
+        "HistoryWriteThrottlesAlarm": ("Write requests of the history table were throttled.", ""),
         "IngestFailedInvocationsAlarm": ("EventBridge could not start the ingest task.", "i_alarm"),
     },
+    "history": {
+        "HistoryKey": (
+            "Customer managed key of the history table, usable through DynamoDB only; retained.",
+            "",
+        ),
+        "HistoryKeyAlias": ("Alias of the history key; retained.", ""),
+        "HistoryTable": (
+            "History table of the DynamoDB store: on demand, point-in-time recovery, deletion protection; retained.",
+            "",
+        ),
+    },
+    "nightstop": _night_stop(),
 }

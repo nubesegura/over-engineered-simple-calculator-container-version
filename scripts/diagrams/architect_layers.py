@@ -56,6 +56,8 @@ INV = inventory()
 N_ALARMS = count(INV, "AWS::CloudWatch::Alarm")
 N_REPOS = count(INV, "AWS::ECR::Repository")
 N_NESTED = sum(len(r["nested"]) for r in INV["roots"].values())
+N_ROOTS = len(INV["roots"])
+ROOT_KINDS = ",".join(INV["roots"])
 
 
 def lbl(general: str, detail: str) -> str:
@@ -81,15 +83,21 @@ COL = {"A": 380, "B": 920, "C": 1460, "D": 2000}
 BW, BH = 400, 100
 
 
+DATA_LANE, DATA_H = 3, 240  # the data lane also holds the frame of the two stores
+HEIGHTS = [DATA_H if i == DATA_LANE else LANE_H for i in range(len(LANES))]
+
+
 def lane_y(i):
-    return TOP + i * (LANE_H + GAP)
+    return TOP + sum(HEIGHTS[:i]) + i * GAP
 
 
 def mid(i):
-    return lane_y(i) + LANE_H / 2
+    return lane_y(i) + HEIGHTS[i] / 2
 
 
-stroke = [d.lane(f"lane{i}", lane_y(i), LANE_H, name, tint) for i, (name, tint) in enumerate(LANES)]
+stroke = [
+    d.lane(f"lane{i}", lane_y(i), HEIGHTS[i], name, tint) for i, (name, tint) in enumerate(LANES)
+]
 
 
 def node(cid, lane, col, title, role, other=False, **kw):
@@ -97,7 +105,7 @@ def node(cid, lane, col, title, role, other=False, **kw):
     d.node(
         cid,
         COL[col],
-        lane_y(lane) + (LANE_H - BH) / 2,
+        mid(lane) - BH / 2,
         kw.pop("w", BW),
         BH,
         title,
@@ -143,6 +151,13 @@ node(
     other=True,
 )
 node(
+    "night",
+    2,
+    "A",
+    "Night stop schedules, dev only",
+    lbl("5 services to 0 at 21:50,<br>back at 08:15 (Panama)", "10 evs-...-<svc>-{stop,start}-dev"),
+)
+node(
     "svcs",
     2,
     "B",
@@ -161,21 +176,41 @@ node(
     2,
     "D",
     "Migrate task",
-    lbl("one-off, run by the deploy script", "ecst-useast2-oecalc-ecs-migrate-<env>"),
+    lbl("postgres only; one-off, run by the deploy", "ecst-useast2-oecalc-ecs-migrate-<env>"),
+)
+STORE_X, STORE_W = COL["A"] - 20, COL["B"] + BW - COL["A"] + 40
+d.box(
+    "store",
+    STORE_X,
+    lane_y(3) + 20,
+    STORE_W,
+    210,
+    "History store: DATA_STORE selects one (both pass the same repository tests)",
+    fill="#ffffff",
+    stroke=stroke[3],
+    dashed=True,
+    valign="top",
+    fs=14,
 )
 node(
-    "redis",
+    "ddb",
     3,
     "A",
-    "Redis cache (ElastiCache)",
-    lbl("one node, TLS, fail-open", "ecc-useast2-oecalc-ecs-<env>"),
+    "History table (DynamoDB), dev only",
+    lbl(
+        "dynamodb; root history: own key,<br>kept when the rest is destroyed",
+        "tb-useast2-oecalc-ecs-history-dev",
+    ),
 )
 node(
     "db",
     3,
     "B",
-    "PostgreSQL 17 (RDS)",
-    lbl("Single-AZ, TLS, private subnets", "rds-useast2-oecalc-ecs-<env>"),
+    "PostgreSQL 17 (RDS) and Redis cache",
+    lbl(
+        "postgres (default); root postgres,<br>absent with dynamodb",
+        "rds-/ecc-useast2-oecalc-ecs-<env>",
+    ),
 )
 node(
     "bucket",
@@ -189,16 +224,16 @@ node(
     3,
     "D",
     "Secrets Manager",
-    lbl("application and master secrets", "sm-useast2-oecalc-ecs-app-<env>"),
+    lbl("postgres only: application and master", "sm-useast2-oecalc-ecs-app-<env>"),
 )
 node(
     "iac",
     4,
     "A",
-    f"2 root stacks, {N_NESTED} nested",
+    f"{N_ROOTS} root stacks in dev, {N_ROOTS - 1} in prod",
     lbl(
-        f"CloudFormation; {N_REPOS} ECR repositories",
-        "stk-useast2-oecalc-ecs-{foundation,app}-<env>",
+        f"CloudFormation, {N_NESTED} nested; {N_REPOS} ECR repositories",
+        f"stk-useast2-oecalc-ecs-{{{ROOT_KINDS}}}-<env>",
     ),
 )
 node(
@@ -206,7 +241,7 @@ node(
     4,
     "B",
     "CloudWatch",
-    lbl(f"JSON logs and {N_ALARMS} alarms", "lg-/alrm-useast2-oecalc-ecs-*"),
+    lbl(f"JSON logs, {N_ALARMS} alarms; night mute (dev)", "lg-/alrm-useast2-oecalc-ecs-*"),
 )
 node(
     "sns",
@@ -221,7 +256,7 @@ node(
     "D",
     "Scheduler and rotation",
     lbl(
-        "Lambda: NAT 08:00-22:00 (dev), secret every 3 days",
+        "NAT on 08:00-22:00 (dev); secret rotation (postgres)",
         "fnc-useast2-oecalc-ecs-{nat-scheduler,db-rotation}",
     ),
 )
@@ -234,13 +269,28 @@ d.edge("browser", "dns", (at("A"), 1), (0.5, 0), num="auto", lp=UP)
 d.edge("browser", "alb", (at("B"), 1), (0.5, 0), num="auto", lp=UP)
 d.edge("alb", "pool", (1, 0.5), (0, 0.5), num="auto", kind="trust")
 d.edge("alb", "svcs", (0.5, 1), (0.5, 0), num="auto", lp=UP)
-d.edge("svcs", "redis", (0, 0.5), (0.5, 0), [(COL["A"] + BW / 2, mid(2))], num="auto", lp=-0.3)
-d.edge("svcs", "db", (0.5, 1), (0.5, 0), num="auto", lp=UP)
+d.edge(
+    "svcs",
+    "store",
+    (0.5, 1),
+    (round((COL["B"] + BW / 2 - STORE_X) / STORE_W, 4), 0),
+    num="auto",
+    lp=-0.3,
+)
 d.edge(
     "uploader", "bucket", (1, 0.5), (1, 0.5), [(1930, mid(0)), (1930, mid(3))], num="auto", lp=0.1
 )
 d.edge("bucket", "ingest", (0.5, 0), (0.5, 1), num="auto", kind="event", lp=UP)
-d.edge("ingest", "db", (0, 0.5), (1, 0.5), [(1390, mid(2)), (1390, mid(3))], num="auto", lp=0.0)
+d.edge(
+    "ingest",
+    "store",
+    (0, 0.5),
+    (1, round((mid(3) - lane_y(3) - 20) / 210, 4)),
+    [(1390, mid(2)), (1390, mid(3))],
+    num="auto",
+    lp=0.0,
+)
+d.edge("night", "svcs", (1, 0.5), (0, 0.5), num="auto", kind="control")
 d.edge("gha", "role", (0.5, 1), (0.5, 0), num="auto", kind="control", lp=UP)
 d.edge("role", "migrate", (0.5, 1), (0.5, 0), num="auto", kind="control", lp=UP)
 d.edge("migrate", "secrets", (0.5, 1), (0.5, 0), num="auto", lp=UP)
@@ -265,37 +315,52 @@ bottom = d.legend(
         (4, "Each service path is forwarded over HTTPS (port 8443) to its service."),
         (
             5,
-            "The calculation services read and write the cache (200 ms timeout; a cache failure never fails a request).",
+            "The services save every calculation before the answer and read the history in the chosen store; with "
+            "postgres the calculation services also use the Redis cache (200 ms timeout, fail-open).",
         ),
-        (6, "Every calculation is saved before the answer; history reads the saved rows."),
-        (7, "A CSV file is written under incoming/ of the ingestion bucket."),
-        (8, "The S3 event matches the rule, which starts one ingest task (dashed: event)."),
-        (9, "The ingest task saves the valid rows, then moves the file and writes a report."),
+        (6, "A CSV file is written under incoming/ of the ingestion bucket."),
+        (7, "The S3 event matches the rule, which starts one ingest task (dashed: event)."),
+        (
+            8,
+            "The ingest task saves the valid rows in the chosen store, then moves the file and writes a report.",
+        ),
+        (
+            9,
+            "dev only: schedules set the services to 0 tasks at night and back in the morning (orange: control plane).",
+        ),
         (10, "The deploy job assumes the baseline role with OIDC (orange: deployment)."),
         (
             11,
-            "Between the foundation root and the app root the deploy script runs the migrate task.",
+            "postgres only: after the postgres root and before the app root the deploy script runs the migrate task.",
         ),
         (
             12,
             "The migrate task reads both secrets, migrates the schema and sets the application password.",
         ),
-        (13, "Secrets Manager invokes the rotation function every 3 days (alternating users)."),
+        (
+            13,
+            "postgres only: Secrets Manager invokes the rotation function every 3 days (alternating users).",
+        ),
         (
             14,
             "Alarms and EventBridge failure rules notify the alerts topic, which e-mails the owner.",
         ),
     ],
     notes=[
-        "Not wired: every task and function logs to CloudWatch; the services and the ingest task read the application "
-        "secret through the NAT gateway and publish errors to the topic; one KMS key encrypts RDS, both secrets, S3, "
-        "ECR, SNS and SQS; images come from the ECR repositories; undeliverable events go to the dead-letter queue.",
-        "dev: the NAT gateway exists only from 08:00 to 22:00 Panama time (scheduler function); prod keeps it on. "
-        "S3 uses a gateway endpoint. Terraform in aws/terraform is an offline reference, never deployed.",
+        "Not wired: every task and function logs to CloudWatch; with postgres the services and the ingest task read "
+        "the application secret through the NAT gateway; they publish errors to the topic; one KMS key encrypts RDS, "
+        "both secrets, S3, ECR, SNS and SQS (the history table has its own); images come from the ECR repositories; "
+        "undeliverable events go to the dead-letter queue.",
+        "dev: the NAT gateway exists only from 08:00 to 22:00 Panama time (scheduler function); prod keeps it on. S3 "
+        "and DynamoDB use gateway endpoints. The night mute covers the healthy host and load balancer 5XX alarms "
+        "from 21:45 to 08:45.",
+        "Status: the CloudFormation stacks drawn here were never deployed. dev runs on Terraform (aws/terraform) with "
+        "DATA_STORE=dynamodb; prod was never deployed.",
         "Grey dashed boxes belong to other repositories or are not created here. The components view is "
-        "architect_components.drawio; the scenarios and every stack resource are in architecture-scenarios.html.",
-        "Solid arrow: synchronous call. Dashed arrow: event or trust. Red dashed arrow: alert path. Orange dashed arrow: "
-        "deployment. Grey dashed box: other repository or not created here. Box colours only follow their lane.",
+        "architect_components.drawio; the scenarios and the nested stack resources are in architecture-scenarios.html.",
+        "Solid arrow: synchronous call. Dashed arrow: event or trust. Red dashed arrow: alert path. Orange dashed "
+        "arrow: deployment or control plane. Grey dashed box: other repository or not created here. Box colours only "
+        "follow their lane.",
     ],
     title="Flow legend and notes",
     semantics=False,

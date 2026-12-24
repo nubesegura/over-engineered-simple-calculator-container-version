@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Rotation nested stack of the foundation root (SAM): the application secret (alternating users) with its
+  Rotation nested stack of the postgres root (SAM): the application secret (alternating users) with its
   resource policy, the rotation function in the private subnets with its role and log group, the
   schedule, the error alarm and the failed-rotation rule. The secret is declared twice (dev: Delete,
   prod: Retain) because DeletionPolicy takes literal values only.

@@ -79,17 +79,8 @@ RETAIN_PAIRS: dict[str, list[tuple[str, str, str, str]]] = {
     "rotation": [("AppSecretDev", "AppSecretProd", "Delete", "Retain")],
     "database": [("DbInstanceDev", "DbInstanceProd", "Delete", "Snapshot")],
 }
-FOUNDATION_PROTECTED = (
-    "SecurityStack",
-    "StorageStack",
-    "DatabaseStack",
-    "RotationStack",
-    "KeyProd",
-    "KeyAliasProd",
-    "DbInstanceProd",
-    "IngestBucketProd",
-    "AppSecretProd",
-)
+FOUNDATION_PROTECTED = ("SecurityStack", "StorageStack", "KeyProd", "KeyAliasProd", "IngestBucketProd")
+POSTGRES_PROTECTED = ("DatabaseStack", "RotationStack", "DbInstanceProd", "AppSecretProd")
 APP_PROTECTED = ("EdgeStack", "LoadBalancer")
 SERVICES = ("add", "sub", "mul", "div", "history")
 USAGE_SERVICES = ("rds", "secretsmanager", "s3", "ecr", "sns", "sqs")
@@ -394,7 +385,8 @@ def key_policy_violations(template: Template) -> list[str]:
     problems: list[str] = []
     for lid, body in keys:
         statements = _statements(_props(body).get("KeyPolicy") or {})
-        usage = producers = False
+        usage = False
+        producers: set[str] = set()
         for statement in statements:
             actions = [str(a) for a in _as_list(statement.get("Action"))]
             principal = statement.get("Principal") or {}
@@ -419,15 +411,16 @@ def key_policy_violations(template: Template) -> list[str]:
                     problems.append(f"{lid}: CreateGrant without kms:ViaService")
             services = [str(s) for s in _as_list(principal.get("Service"))]
             if services:
-                if "aws:SourceAccount" not in equals:
+                # EventBridge supports no source condition on an encrypted topic: accepted for the dev key only.
+                if "aws:SourceAccount" not in equals and (lid, services) != ("KeyDev", ["events.amazonaws.com"]):
                     problems.append(f"{lid}: service statement without aws:SourceAccount")
                 if any(s.split(".")[0] in {"sns", "sqs", "logs"} for s in services):
                     problems.append(f"{lid}: service principal {services} not allowed")
-                if set(PRODUCER_SERVICES) == set(services):
-                    producers = {"kms:GenerateDataKey*", "kms:Decrypt"} <= set(actions)
+                if {"kms:GenerateDataKey*", "kms:Decrypt"} <= set(actions):
+                    producers |= set(services)
         if not usage:
             problems.append(f"{lid}: no usage statement for the account principal")
-        if not producers:
+        if producers != set(PRODUCER_SERVICES):
             problems.append(f"{lid}: no producer statement for cloudwatch, events and scheduler")
     return problems
 
@@ -516,6 +509,19 @@ def rule_failures(template: Template, parameters: dict[str, Any], env: str) -> l
             if not _evaluate(assertion["Assert"], values):
                 failures.append(f"{env}: {rule}: {assertion.get('AssertDescription')}")
     return failures
+
+
+def resolve_store(node: Any, store: str) -> Any:
+    """The template as CloudFormation reads it for one data store (the IsPostgres choices applied)."""
+    if node == {"Ref": "AWS::NoValue"}:
+        return None
+    if isinstance(node, dict):
+        if "Fn::If" in node and node["Fn::If"][0] == "IsPostgres":
+            return resolve_store(node["Fn::If"][1 if store == "postgres" else 2], store)
+        return {k: v for k, v in ((k, resolve_store(v, store)) for k, v in node.items()) if v is not None}
+    if isinstance(node, list):
+        return [v for v in (resolve_store(item, store) for item in node) if v is not None]
+    return node
 
 
 def rules_exist_violations(template: Template) -> list[str]:
@@ -823,7 +829,7 @@ def _json(path: Path) -> Any:
 
 
 def test_roles_on_tree(all_templates: dict[str, Template]) -> None:
-    assert sum(len(list(_resources(t, "AWS::IAM::Role"))) for t in all_templates.values()) == 19
+    assert sum(len(list(_resources(t, "AWS::IAM::Role"))) for t in all_templates.values()) == 20
     for name, template in all_templates.items():
         assert role_violations(template) == [], name
 
@@ -853,7 +859,7 @@ def test_role_single_defects_on_a_tree_copy(plant: str, app_nested: dict[str, Te
     elif plant == "managed":
         role["Properties"]["ManagedPolicyArns"] = ["arn:aws:iam::aws:policy/AdministratorAccess"]
     elif plant == "star":
-        role["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][0]["Action"] = "secretsmanager:*"
+        role["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][-1]["Action"] = "secretsmanager:*"
     else:
         role["Properties"]["Policies"].append(copy.deepcopy(role["Properties"]["Policies"][0]))
     assert role_violations(bad)
@@ -995,8 +1001,10 @@ def test_names_planted(cfn_load: Loader, controls: Path) -> None:
 
 
 @pytest.mark.parametrize("template_name", sorted(RETAIN_PAIRS))
-def test_retain_pairs_on_tree(template_name: str, foundation_nested: dict[str, Template]) -> None:
-    assert retain_violations(foundation_nested[template_name], RETAIN_PAIRS[template_name]) == []
+def test_retain_pairs_on_tree(
+    template_name: str, foundation_nested: dict[str, Template], postgres_nested: dict[str, Template]
+) -> None:
+    assert retain_violations({**foundation_nested, **postgres_nested}[template_name], RETAIN_PAIRS[template_name]) == []
 
 
 def test_retain_planted(cfn_load: Loader, controls: Path) -> None:
@@ -1009,9 +1017,12 @@ def test_retain_planted(cfn_load: Loader, controls: Path) -> None:
     assert any("different types" in v for v in violations)
 
 
-def test_nested_stacks_of_the_roots_keep_explicit_policies(foundation_root: Template, app_root: Template) -> None:
+def test_nested_stacks_of_the_roots_keep_explicit_policies(
+    foundation_root: Template, app_root: Template, postgres_root: Template
+) -> None:
     assert nested_policy_violations(foundation_root) == []
     assert nested_policy_violations(app_root) == []
+    assert nested_policy_violations(postgres_root) == []
 
 
 def test_nested_stack_policies_planted(cfn_load: Loader, app_root: Template) -> None:
@@ -1029,15 +1040,18 @@ def test_prod_stack_policies_on_tree(
 ) -> None:
     foundation = _json(templates_dir / "stack-policy-foundation-prod.json")
     app = _json(templates_dir / "stack-policy-app-prod.json")
+    postgres = _json(templates_dir / "stack-policy-postgres-prod.json")
     assert stack_policy_violations(foundation, FOUNDATION_PROTECTED) == []
+    assert stack_policy_violations(postgres, POSTGRES_PROTECTED) == []
     assert stack_policy_violations(app, APP_PROTECTED, ("Update:Replace",)) == []
     assert policy_target_violations(stacks, all_templates, "foundation", FOUNDATION_PROTECTED) == []
     assert policy_target_violations(stacks, all_templates, "app", APP_PROTECTED) == []
+    assert policy_target_violations(stacks, all_templates, "postgres", POSTGRES_PROTECTED) == []
 
 
 def test_stack_policy_planted(controls: Path) -> None:
     weak = _json(controls / "stack_policy_weak.json")
-    violations = stack_policy_violations(weak, FOUNDATION_PROTECTED)
+    violations = stack_policy_violations(weak, (*FOUNDATION_PROTECTED, *POSTGRES_PROTECTED))
     assert any("no statement allows Update:*" in v for v in violations)
     assert any(v.startswith("KeyProd:") for v in violations)
     assert any(v.startswith("SecurityStack:") for v in violations)  # only Replace is denied there, not Delete
@@ -1066,6 +1080,15 @@ def test_key_policy_on_tree(foundation_nested: dict[str, Template]) -> None:
     template = foundation_nested["security"]
     assert len(list(_resources(template, "AWS::KMS::Key"))) == 2
     assert key_policy_violations(template) == []
+    dev_key = template["Resources"]["KeyDev"]["Properties"]["KeyPolicy"]["Statement"]
+    assert [s["Principal"]["Service"] for s in dev_key if "Service" in s["Principal"] and "Condition" not in s] == [
+        ["events.amazonaws.com"]
+    ]
+
+
+def test_dynamodb_endpoint_uses_only_the_private_route_table(foundation_nested: dict[str, Template]) -> None:
+    endpoint = _props(foundation_nested["network"]["Resources"]["DynamoDbEndpoint"])
+    assert (endpoint["VpcEndpointType"], endpoint["RouteTableIds"]) == ("Gateway", [{"Ref": "PrivateRouteTable"}])
 
 
 def test_key_policy_planted(cfn_load: Loader, controls: Path) -> None:
@@ -1086,7 +1109,7 @@ def test_key_policy_each_producer_is_required(service: str, foundation_nested: d
     for _, key in _resources(bad, "AWS::KMS::Key"):
         for statement in _props(key)["KeyPolicy"]["Statement"]:
             principal = statement["Principal"].get("Service")
-            if principal:
+            if principal and service in principal:
                 principal.remove(service)
     assert any("no producer statement" in v for v in key_policy_violations(bad))
 
@@ -1112,9 +1135,14 @@ def test_nat_schedule_parameter(parameter_files: dict[str, dict[str, Any]], cont
     assert nat_parameter_violations(weak) == ["prod: NatScheduleEnabled is not false"]
 
 
-def test_rules_exist_in_both_roots(foundation_root: Template, app_root: Template) -> None:
+def test_rules_exist_in_both_roots(
+    foundation_root: Template,
+    app_root: Template,
+    postgres_root: Template,
+) -> None:
     assert rules_exist_violations(foundation_root) == []
     assert rules_exist_violations(app_root) == []
+    assert rules_exist_violations(postgres_root) == []
     assert len(rules_exist_violations({"Rules": {}})) == 2
 
 
@@ -1125,12 +1153,69 @@ def test_rules_exist_planted(foundation_root: Template) -> None:
     assert len(rules_exist_violations(bad)) == 2
 
 
+# What the deploy script supplies to the app root at run time, per data store.
+STORE_INPUTS = dict.fromkeys(
+    ("AppSecretArn", "DbEndpointAddress", "DbPort", "DbName", "RedisEndpointAddress", "RedisPort"), "x"
+)
+TABLE_INPUTS = dict.fromkeys(("HistoryTableName", "HistoryTableArn", "HistoryKmsKeyArn"), "x")
+
+
+def test_dynamodb_tasks_get_only_their_table_action(app_nested: dict[str, Template]) -> None:
+    actions: dict[str, list[str]] = {}
+    for name in ("services", "ingestion"):
+        template = resolve_store(app_nested[name], "dynamodb")
+        for lid, body in _resources(template, "AWS::ECS::TaskDefinition"):
+            variables = {e["Name"] for c in _props(body)["ContainerDefinitions"] for e in c["Environment"]}
+            assert {"DATA_STORE", "HISTORY_TABLE_NAME", "AWS_ACCOUNT_ID_ENDPOINT_MODE"} <= variables, lid
+            assert not [v for v in variables if v.startswith(("DB_", "REDIS_", "APP_SECRET"))], lid
+        for lid, body in _resources(template, "AWS::IAM::Role"):
+            found = [str(a) for s in _role_statements(body) for a in _as_list(s.get("Action"))]
+            assert not [a for a in found if a.startswith("secretsmanager:")], lid
+            if table := [a for a in found if a.startswith("dynamodb:")]:
+                actions[lid] = table
+    write = ["dynamodb:PutItem"]
+    assert actions == {
+        **{f"TaskRole{name}": write for name in ("Add", "Sub", "Mul", "Div")},
+        "TaskRoleHistory": ["dynamodb:Query"],
+        "TaskRole": write,
+    }
+
+
+def test_night_stop_has_ten_schedules_and_exists_only_in_dev(
+    app_root: Template, app_nested: dict[str, Template], stacks: dict[str, Any]
+) -> None:
+    schedules = list(_resources(app_nested["night-stop"], "AWS::Scheduler::Schedule"))
+    entry = next(e for e in stacks["roots"]["app"]["nestedStacks"] if e["logicalId"] == "NightStopStack")
+    assert (len(schedules), app_root["Resources"]["NightStopStack"]["Condition"], entry["environments"]) == (
+        10,
+        "IsDev",
+        ["dev"],
+    )
+
+
+def test_night_mute_and_failed_task_pattern_leave_the_night_quiet(app_nested: dict[str, Template]) -> None:
+    mute = app_nested["night-stop"]["Resources"]["NightMuteRule"]["Properties"]
+    pattern = app_nested["ingestion"]["Resources"]["TaskFailedRule"]["Properties"]["EventPattern"]
+    assert (len(mute["MuteTargets"]["AlarmNames"]), pattern["detail"]["$or"]) == (
+        6,
+        [
+            {"containers": {"exitCode": [{"anything-but": 0}]}, "stopCode": ["EssentialContainerExited"]},
+            {"stopCode": ["TaskFailedToStart"]},
+        ],
+    )
+
+
 def test_parameter_files_satisfy_the_rules(
-    foundation_root: Template, app_root: Template, parameter_files: dict[str, dict[str, Any]]
+    foundation_root: Template,
+    app_root: Template,
+    parameter_files: dict[str, dict[str, Any]],
+    postgres_root: Template,
 ) -> None:
     for env, content in parameter_files.items():
         assert rule_failures(foundation_root, content["Parameters"], env) == []
-        assert rule_failures(app_root, {**content["Parameters"], "WebAclArn": ""}, env) == []
+        assert rule_failures(postgres_root, content["Parameters"], env) == []
+        supplied = {**content["Parameters"], **STORE_INPUTS, **TABLE_INPUTS, "WebAclArn": ""}
+        assert rule_failures(app_root, supplied, env) == []
 
 
 def test_rules_reject_the_weak_prod_file(foundation_root: Template, app_root: Template, controls: Path) -> None:
@@ -1144,19 +1229,24 @@ FOUNDATION_WEAKENINGS = [
     ("prod", "LogRetentionDays", "14"),
     ("prod", "EnableFlowLogs", "false"),
     ("prod", "NatScheduleEnabled", "true"),
-    ("prod", "DbDeletionProtection", "false"),
-    ("prod", "DbBackupRetentionDays", "1"),
-    ("prod", "EnableDbLogExports", "false"),
     ("prod", "EnableContainerInsights", "false"),
     ("prod", "EnableXRay", "false"),
     ("prod", "ForceDestroyData", "true"),
-    ("dev", "DbDeletionProtection", "true"),
     ("dev", "ForceDestroyData", "false"),
+]
+POSTGRES_WEAKENINGS = [
+    ("prod", "DbDeletionProtection", "false"),
+    ("prod", "DbBackupRetentionDays", "1"),
+    ("prod", "EnableDbLogExports", "false"),
+    ("prod", "LogRetentionDays", "14"),
+    ("prod", "EnableXRay", "false"),
+    ("dev", "DbDeletionProtection", "true"),
 ]
 APP_WEAKENINGS = [
     ("prod", "WebOrigin", "*"),
     ("prod", "AlbDeletionProtection", "false"),
     ("prod", "LogRetentionDays", "14"),
+    ("prod", "DataStore", "dynamodb"),
     ("dev", "AlbDeletionProtection", "true"),
     ("dev", "WebAclArn", "arn:aws:wafv2:us-east-2:123456789012:regional/webacl/x/y"),
 ]
@@ -1170,19 +1260,33 @@ def test_foundation_rules_reject_each_weakened_value(
     assert rule_failures(foundation_root, params, env)
 
 
+@pytest.mark.parametrize(("env", "name", "value"), POSTGRES_WEAKENINGS)
+def test_postgres_rules_reject_each_weakened_value(
+    env: str, name: str, value: str, postgres_root: Template, parameter_files: dict[str, dict[str, Any]]
+) -> None:
+    params = {**parameter_files[env]["Parameters"], name: value}
+    assert rule_failures(postgres_root, params, env)
+
+
 @pytest.mark.parametrize(("env", "name", "value"), APP_WEAKENINGS)
 def test_app_rules_reject_each_weakened_value(
     env: str, name: str, value: str, app_root: Template, parameter_files: dict[str, dict[str, Any]]
 ) -> None:
-    params = {**parameter_files[env]["Parameters"], name: value}
+    params = {**parameter_files[env]["Parameters"], **STORE_INPUTS, **TABLE_INPUTS, name: value}
     assert rule_failures(app_root, params, env)
 
 
-def test_task_definitions_on_tree(app_nested: dict[str, Template], foundation_nested: dict[str, Template]) -> None:
+def test_task_definitions_on_tree(
+    app_nested: dict[str, Template],
+    foundation_nested: dict[str, Template],
+    postgres_nested: dict[str, Template],
+) -> None:
     assert len(_task_definitions(app_nested["services"])) == 5
     assert len(_task_definitions(app_nested["ingestion"])) == 1
-    for template in (app_nested["services"], app_nested["ingestion"], foundation_nested["cluster"]):
-        assert task_definition_violations(template) == []
+    # Resolved per data store: a variable inside an Fn::If choice has no Name to check.
+    for store in ("postgres", "dynamodb"):
+        for template in (app_nested["services"], app_nested["ingestion"], postgres_nested["migration"]):
+            assert task_definition_violations(resolve_store(template, store)) == []
 
 
 def test_task_definitions_planted(cfn_load: Loader, controls: Path) -> None:
@@ -1285,9 +1389,14 @@ def test_ingestion_planted(cfn_load: Loader, controls: Path) -> None:
     assert ingestion_violations({"Resources": {}}) == ["IngestRule missing"]
 
 
-def test_alarms_on_tree(app_nested: dict[str, Template]) -> None:
-    assert len(list(_resources(app_nested["alarms"], "AWS::CloudWatch::Alarm"))) == 21
-    assert alarm_violations(app_nested["alarms"]) == []
+def test_alarms_on_tree(
+    app_nested: dict[str, Template],
+    postgres_nested: dict[str, Template],
+) -> None:
+    assert len(list(_resources(app_nested["alarms"], "AWS::CloudWatch::Alarm"))) == 20
+    database = dict(_resources(postgres_nested["database"], "AWS::CloudWatch::Alarm"))
+    assert len(database) == 3
+    assert alarm_violations({"Resources": {**app_nested["alarms"]["Resources"], **database}}) == []
 
 
 def test_alarms_planted(cfn_load: Loader, controls: Path) -> None:

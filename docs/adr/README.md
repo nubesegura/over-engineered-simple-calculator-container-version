@@ -10,3 +10,5 @@
 - [0008 CloudFormation only, two root stacks, guarded change sets](0008-two-root-cloudformation-deployment.md)
 - [0009 Terraform and Terragrunt deploy dev; started as an offline reference](0009-terraform-offline-reference.md)
 - [0010 Terraform in three layers: blocks, components and units](0010-blocks-components-and-units.md)
+- [0011 Data store switch between PostgreSQL and DynamoDB, and night stop](0011-data-store-switch-and-night-stop.md)
+- [0012 Four CloudFormation root stacks and a kept history](0012-four-cloudformation-roots.md)

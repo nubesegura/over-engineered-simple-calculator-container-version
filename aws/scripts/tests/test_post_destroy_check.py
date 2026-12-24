@@ -298,3 +298,17 @@ def test_the_history_table_and_its_key_are_kept_while_the_key_is_enabled(
     result, out = world.main()
     assert result == code
     assert label in out.text
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "label"),
+    [("UPDATE_COMPLETE", 0, "(not counted): 1"), ("UPDATE_ROLLBACK_FAILED", 1, "LEFT OVER: 1")],
+)
+def test_the_history_stack_is_kept_only_while_it_is_healthy(world: World, status: str, code: int, label: str) -> None:
+    name = "stk-useast2-oecalc-ecs-history-dev"
+    world.tagging.resources = [f"arn:aws:cloudformation:us-east-2:{ACCOUNT}:stack/{name}/0fake"]
+    found = {"Stacks": [{"StackStatus": status}]}
+    world.factory.clients["cloudformation"] = SimpleNamespace(describe_stacks=lambda **kwargs: found)
+    result, out = world.main()
+    assert result == code
+    assert label in out.text

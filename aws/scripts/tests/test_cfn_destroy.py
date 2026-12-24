@@ -18,6 +18,7 @@ from mask import Masker
 from support import REAL_AWS, fake_outputs
 
 ZONE_ID = "Z0FAKEZONE000001"
+POSTGRES = FOUNDATION.replace("-foundation-", "-postgres-")
 REPOSITORY = "over-engineered-simple-calculator-container-version"
 
 
@@ -84,6 +85,12 @@ class DestroyCfn(FakeStackCfn):
         super().__init__(events, foundation, app)
         self.fail_delete: set[str] = set()
         self.keep: set[str] = set()  # delete_stack accepted but the stack stays as it is
+        self.data_store = "dynamodb"  # the DataStore parameter of the deployed app root
+
+    def describe_stacks(self, **kwargs: Any) -> dict[str, Any]:
+        found = super().describe_stacks(**kwargs)
+        found["Stacks"][0]["Parameters"] = [{"ParameterKey": "DataStore", "ParameterValue": self.data_store}]
+        return found
 
     def delete_stack(self, **kwargs: Any) -> dict[str, Any]:
         name = kwargs["StackName"]
@@ -170,7 +177,7 @@ class DestroyWorld:
     def __init__(self) -> None:
         self.events: list[str] = []
         self.cfn = DestroyCfn(self.events, FOUNDATION, APP)
-        self.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+        self.cfn.status = dict.fromkeys(self.cfn.kinds, "CREATE_COMPLETE")
         self.cfn.outputs = {**fake_outputs(), "IngestBucketName": "fake-ingest-bucket-dev-0001"}
         self.ec2 = DestroyEc2(self.events)
         self.lam = OffLambda(self.events, self.ec2)
@@ -262,9 +269,33 @@ def test_destroy_runs_the_steps_in_the_order_of_the_design(world: DestroyWorld) 
         "empty_bucket",
         "empty_bucket",
         "delete_stack:app",
+        "delete_stack:postgres",
         "delete_stack:foundation",
         "force_delete_secret",
-    ]
+    ]  # the history stack is in no delete call
+
+
+@pytest.mark.parametrize("mode", ["plan", "destroy"])
+def test_the_history_stack_is_named_as_kept(world: DestroyWorld, mode: str) -> None:
+    assert any(line.startswith("Kept: history stack") for line in run(world, mode=mode).summary)
+
+
+def test_the_two_halves_split_before_the_foundation_so_that_the_session_is_renewed(world: DestroyWorld) -> None:
+    def half(name: str, hour: int) -> int:
+        return cfn_destroy.main(
+            ["--env", "dev", "--mode", "destroy", "--half", name],
+            environ={"AWS_REGION": "us-east-2"},
+            factory=world.factory,
+            sleep=world.sleep,
+            emit=lambda line: None,
+            clock=lambda: datetime(2026, 12, 23, hour, tzinfo=UTC),
+        )
+
+    assert half("last", 17) == 1 and writes(world) == []  # refused while app or postgres exist
+    assert half("first", 11) == 0
+    assert writes(world)[-2:] == ["delete_stack:app", "delete_stack:postgres"]
+    assert half("last", 12) == 0  # started before the morning window: it is finished inside it
+    assert writes(world)[-1] == "delete_stack:foundation"
 
 
 def test_the_ecs_weight_is_read_before_anything_changes(world: DestroyWorld) -> None:
@@ -425,7 +456,7 @@ def test_a_secret_still_live_is_reported_not_deleted(world: DestroyWorld) -> Non
 
 
 def test_nothing_to_destroy_is_a_clean_run(world: DestroyWorld) -> None:
-    world.cfn.status = {FOUNDATION: None, APP: None}
+    world.cfn.status = dict.fromkeys(world.cfn.kinds)
     out = Output()
     result = run(world, out)
     assert result.executed is True

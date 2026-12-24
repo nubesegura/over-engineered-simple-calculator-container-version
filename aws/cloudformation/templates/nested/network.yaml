@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Network nested stack of the foundation root: VPC, two public and two private subnets in two zones,
-  internet gateway, route tables, S3 gateway endpoint, NAT Elastic IP, security groups with rules by
+  internet gateway, route tables, S3 and DynamoDB gateway endpoints, NAT Elastic IP, security groups with rules by
   reference, and the VPC flow log (prod only). The NAT gateway and the private default route are created
   by the NAT scheduler function; the default security group is locked by a deploy step.
 
@@ -193,6 +193,20 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub "vpce-${StrippedRegion}-${Context}-ecs-s3-${EnvironmentType}"
+
+  # Free gateway endpoint of the history table on the private table only, with the default endpoint policy:
+  # the task roles limit the actions and the table.
+  DynamoDbEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      Tags:
+        - Key: Name
+          Value: !Sub "vpce-${StrippedRegion}-${Context}-ecs-dynamodb-${EnvironmentType}"
 
   # Fixed address of the NAT gateway; the scheduler function attaches it when it creates the gateway.
   NatEip:

@@ -903,7 +903,7 @@ function buildRuleTable() {
   }
 }
 function buildStackTable() {
-  $('stacks-desc').textContent = 'Nested stacks of the two root stacks (CloudFormation) and the deploy script. A group is created in one place and attached in another: the attaching stack only passes the group id it receives as a parameter.';
+  $('stacks-desc').textContent = 'Nested stacks of the CloudFormation root stacks and the deploy script. A group is created in one place and attached in another: the attaching stack only passes the group id it receives as a parameter.';
   const t = $('stack-table');
   tableHead(t, [['Stack or script', '20%'], ['Creates', '30%'], ['Attaches', ''], ['Why', '']]);
   const tb = document.createElement('tbody');

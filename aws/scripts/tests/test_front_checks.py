@@ -30,6 +30,10 @@ ROLE = f"arn:aws:iam::{FAKE_ACCOUNT}:role/fake-deploy-role"
 DEV_SECRET = "sm-useast2-oecalc-ecs-app-dev"
 DEV_ALIAS = "alias/kms-useast2-oecalc-ecs-data-dev"
 DEV_PARAMETER = "/oecalc/dev/api-backends/ecs/dns-name"
+HISTORY_TABLE = "tb-useast2-oecalc-ecs-history-dev"
+HISTORY_ALIAS = "alias/kms-useast2-oecalc-ecs-history-dev"
+STATE_PARAMETER = "/addons/org/tfstate/bucket-name"
+STATE_KEY = "over-engineered-simple-calculator-container-version/dev/history-store/terraform.tfstate"
 NOON = datetime(2026, 12, 14, 17, 0, tzinfo=UTC)  # 12:00 in America/Panama
 
 
@@ -49,6 +53,10 @@ class FakeStacks:
 
     def __init__(self, existing: set[str] | None = None) -> None:
         self.existing = existing or set()
+        self.resources: list[dict[str, str]] = []
+
+    def describe_stack_resources(self, **kwargs: Any) -> dict[str, Any]:
+        return {"StackResources": self.resources}
 
     def describe_stacks(self, **kwargs: Any) -> dict[str, Any]:
         name = kwargs["StackName"]
@@ -116,6 +124,7 @@ def run(
     when: datetime = NOON,
     bucket: bool = True,
     require_secrets: bool = True,
+    history_owner: bool = False,
 ) -> front_checks.Report:
     return front_checks.run_checks(
         env,
@@ -124,6 +133,7 @@ def run(
         masker=Masker(out or Output()),
         bucket=bucket,
         require_secrets=require_secrets,
+        history_owner=history_owner,
         aws_root=aws_tree,
         clock=lambda: when,
     )
@@ -290,16 +300,18 @@ def test_an_existing_contract_parameter_blocks_while_the_app_root_is_absent(worl
 def test_names_owned_by_an_existing_root_are_not_checked(world: World, aws_tree: Path) -> None:
     boto3.client("secretsmanager", region_name=REGION).create_secret(Name=DEV_SECRET, SecretString="x")
     boto3.client("ssm", region_name=REGION).put_parameter(Name=DEV_PARAMETER, Value="x", Type="String")
-    world.stacks.existing = {"stk-useast2-oecalc-ecs-foundation-dev", "stk-useast2-oecalc-ecs-app-dev"}
+    world.stacks.existing = {f"stk-useast2-oecalc-ecs-{root}-dev" for root in ("foundation", "postgres", "app")}
     assert run(world, aws_tree).failures == []
 
 
-def test_a_secret_is_not_checked_once_the_foundation_exists_even_if_the_app_is_absent(
-    world: World, aws_tree: Path
+@pytest.mark.parametrize(("store", "root", "refused"), [("", "foundation", True), ("dynamodb", "foundation", False)])
+def test_the_secret_is_reserved_until_the_postgres_stack_exists_in_the_postgres_store(
+    world: World, aws_tree: Path, store: str, root: str, refused: bool
 ) -> None:
     boto3.client("secretsmanager", region_name=REGION).create_secret(Name=DEV_SECRET, SecretString="x")
-    world.stacks.existing = {"stk-useast2-oecalc-ecs-foundation-dev"}
-    assert run(world, aws_tree).failures == []
+    world.stacks.existing = {f"stk-useast2-oecalc-ecs-{root}-dev"}
+    report = run(world, aws_tree, environ=good_environ(DATA_STORE=store))
+    assert any(f"secret {DEV_SECRET}" in f for f in report.failures) is refused
 
 
 def test_a_stack_status_error_is_reported_with_the_code(world: World, aws_tree: Path) -> None:
@@ -310,6 +322,73 @@ def test_a_stack_status_error_is_reported_with_the_code(world: World, aws_tree: 
     world.overrides["cloudformation"] = Broken()
     report = run(world, aws_tree)
     assert any("cannot check the reserved names" in f or "AccessDenied" in f for f in report.failures)
+
+
+# -- history table ownership ------------------------------------------------------------------
+
+
+def history_world(world: World, *, in_stack: bool, in_state: bool) -> World:
+    """The history table and alias exist; the stack and the Terraform state hold them or not."""
+    boto3.client("dynamodb", region_name=REGION).create_table(
+        TableName=HISTORY_TABLE,
+        BillingMode="PAY_PER_REQUEST",
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+    )
+    kms = boto3.client("kms", region_name=REGION)
+    kms.create_alias(AliasName=HISTORY_ALIAS, TargetKeyId=kms.create_key()["KeyMetadata"]["KeyId"])
+    names = (("AWS::DynamoDB::Table", HISTORY_TABLE), ("AWS::KMS::Alias", HISTORY_ALIAS))
+    if in_stack:
+        world.stacks.existing = {"stk-useast2-oecalc-ecs-history-dev"}
+        world.stacks.resources = [
+            {"ResourceType": kind, "PhysicalResourceId": name, "ResourceStatus": "CREATE_COMPLETE"}
+            for kind, name in names
+        ]
+    boto3.client("ssm", region_name=REGION).put_parameter(Name=STATE_PARAMETER, Value=BUCKET, Type="String")
+    if in_state:
+        resources = [
+            {"mode": "managed", "type": kind, "instances": [{"attributes": {"name": name}}]}
+            for kind, name in (("aws_dynamodb_table", HISTORY_TABLE), ("aws_kms_alias", HISTORY_ALIAS))
+        ]
+        boto3.client("s3", region_name=REGION).put_object(
+            Bucket=BUCKET, Key=STATE_KEY, Body=json.dumps({"resources": resources})
+        )
+    return world
+
+
+@pytest.mark.parametrize(
+    ("tool", "in_stack", "in_state", "refusal"),
+    [
+        ("", False, True, "outside the history stack"),
+        ("", True, False, None),
+        ("terraform", True, True, "belongs to the CloudFormation history stack"),
+        ("terraform", False, False, "the history-store state does not hold"),
+        ("terraform", False, True, None),
+    ],
+)
+def test_each_tool_refuses_a_history_table_it_does_not_own(
+    world: World, aws_tree: Path, tool: str, in_stack: bool, in_state: bool, refusal: str | None
+) -> None:
+    owned = history_world(world, in_stack=in_stack, in_state=in_state)
+    failures = run(owned, aws_tree, environ=good_environ(IAC_TOOL=tool), history_owner=True).failures
+    assert (failures == []) if refusal is None else (refusal in failures[0] and "IAC_TOOL" in failures[0])
+
+
+def test_a_history_stack_deleted_by_hand_needs_only_the_import(world: World, aws_tree: Path) -> None:
+    owned = history_world(world, in_stack=False, in_state=False)
+    failure = run(owned, aws_tree, environ=good_environ(), history_owner=True).failures[0]
+    assert "history stack was deleted by hand" in failure and "only the import" in failure
+
+
+def test_the_history_ownership_is_checked_only_when_asked(world: World, aws_tree: Path) -> None:
+    assert run(history_world(world, in_stack=False, in_state=False), aws_tree).failures == []
+
+
+def test_an_unreadable_state_fails_closed(world: World, aws_tree: Path) -> None:
+    owned = history_world(world, in_stack=False, in_state=False)
+    boto3.client("s3", region_name=REGION).put_object(Bucket=BUCKET, Key=STATE_KEY, Body="not json")
+    report = run(owned, aws_tree, environ=good_environ(IAC_TOOL="terraform"), history_owner=True)
+    assert report.failures == ["cannot read the Terraform state of the history-store unit (JSONDecodeError)"]
 
 
 # -- dev NAT off time (A13) -------------------------------------------------------------------
@@ -324,27 +403,18 @@ def panama(hour: int, minute: int) -> datetime:
     )
 
 
-@pytest.mark.parametrize(("hour", "minute"), [(20, 45), (21, 0), (21, 59)])
-def test_dev_refuses_to_start_within_75_minutes_of_the_off_time(
-    world: World, aws_tree: Path, hour: int, minute: int
+@pytest.mark.parametrize("tool", ["", "terraform"])
+@pytest.mark.parametrize(("hour", "minute"), [(20, 20), (20, 21), (21, 59)])
+def test_dev_refuses_to_start_within_100_minutes_of_the_off_time_with_either_tool(
+    world: World, aws_tree: Path, tool: str, hour: int, minute: int
 ) -> None:
-    report = run(world, aws_tree, when=panama(hour, minute))
-    assert any("nightly NAT shutdown" in f and "75 minutes" in f for f in report.failures)
+    report = run(world, aws_tree, environ=good_environ(IAC_TOOL=tool), when=panama(hour, minute))
+    assert any("100 minutes" in f and "or from 22:00" in f for f in report.failures)
 
 
-@pytest.mark.parametrize(("hour", "minute"), [(20, 44), (22, 0), (23, 30), (8, 0), (12, 0)])
+@pytest.mark.parametrize(("hour", "minute"), [(20, 19), (22, 0), (23, 30), (8, 0), (12, 0)])
 def test_dev_starts_outside_the_window(world: World, aws_tree: Path, hour: int, minute: int) -> None:
     assert run(world, aws_tree, when=panama(hour, minute)).failures == []
-
-
-@pytest.mark.parametrize(
-    ("tool", "minute", "refused"), [("terraform", 20, True), ("terraform", 19, False), ("", 20, False)]
-)
-def test_the_terraform_path_stops_starts_from_100_minutes_before(
-    world: World, aws_tree: Path, tool: str, minute: int, refused: bool
-) -> None:
-    report = run(world, aws_tree, environ=good_environ(IAC_TOOL=tool), when=panama(20, minute))
-    assert any("100 minutes" in f for f in report.failures) is refused
 
 
 def test_a_disabled_schedule_has_no_window(world: World, aws_tree: Path) -> None:

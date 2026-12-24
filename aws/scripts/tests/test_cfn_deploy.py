@@ -22,6 +22,7 @@ CLIENT = "fakeclientid0123456789abcd"
 EMAIL = "owner-fake@example.org"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 ORDER_OF_A_FIRST_DEPLOY = [
+    "execute:history",
     "package:foundation",
     "create_change_set:foundation",
     "guard:foundation",
@@ -33,6 +34,11 @@ ORDER_OF_A_FIRST_DEPLOY = [
     "nat_on",
     "ecr_login",
     "push:ecr-fake-add",
+    "package:postgres",
+    "create_change_set:postgres",
+    "guard:postgres",
+    "verify:postgres",
+    "execute:postgres",
     "migration:run",
     "package:app",
     "create_change_set:app",
@@ -69,6 +75,7 @@ def run_deploy(
     env: str = "dev",
     mode: str = "deploy",
     variables: dict[str, str] | None = None,
+    half: str | None = None,
 ) -> cfn_deploy.DeployResult:
     return cfn_deploy.deploy(
         env,
@@ -82,6 +89,7 @@ def run_deploy(
         packager=world.packager,
         verifier=world.verifier,
         aws_root=aws_tree,
+        half=half,
     )
 
 
@@ -100,8 +108,25 @@ def only(events: list[str], prefixes: tuple[str, ...]) -> list[str]:
 def test_a_first_deploy_runs_the_steps_in_the_order_of_the_design(world: World, aws_tree: Path) -> None:
     result = run_deploy(world, aws_tree)
     assert subsequence(world.events, ORDER_OF_A_FIRST_DEPLOY)
-    assert result.executed == {"foundation": True, "app": True}
+    assert result.executed == {"history": True, "foundation": True, "postgres": True, "app": True}
     assert world.events[-1] == "execute:app"
+
+
+def test_a_deploy_with_dynamodb_never_touches_the_postgres_stack_and_runs_no_migration(
+    world: World, aws_tree: Path
+) -> None:
+    world.cfn.status[world.cfn.postgres] = "UPDATE_COMPLETE"
+    result = run_deploy(world, aws_tree, variables=environ(DATA_STORE="dynamodb"))
+    assert subsequence(world.events, ["execute:history", "execute:foundation", "nat_on", "execute:app"])
+    assert [e for e in world.events if e.endswith(":postgres") or e.startswith("migration:")] == []
+    assert result.executed == {"history": True, "foundation": True, "app": True}
+
+
+def test_prod_refuses_dynamodb_before_any_change(tmp_path: Path, aws_tree: Path) -> None:
+    world = World(tmp_path, "prod")
+    with pytest.raises(ScriptError, match="only available for dev"):
+        run_deploy(world, aws_tree, env="prod", variables=environ(DATA_STORE="dynamodb"))
+    assert world.events == []
 
 
 def test_the_seven_images_are_pushed_after_the_nat_and_before_the_migration(world: World, aws_tree: Path) -> None:
@@ -131,13 +156,14 @@ def test_the_foundation_change_set_carries_only_the_foundation_keys_and_the_app_
     run_deploy(world, aws_tree)
     foundation = {p["ParameterKey"]: p["ParameterValue"] for p in world.cfn.created[FOUNDATION]["Parameters"]}
     app = {p["ParameterKey"]: p["ParameterValue"] for p in world.cfn.created[APP]["Parameters"]}
-    assert "ImageTag" not in foundation and "AlertEmail" in foundation and "MigrationImageTag" in foundation
+    postgres = {p["ParameterKey"]: p["ParameterValue"] for p in world.cfn.created[world.cfn.postgres]["Parameters"]}
+    assert "ImageTag" not in foundation and "AlertEmail" in foundation and "MigrationImageTag" not in foundation
     assert "EnableFlowLogs" not in app and app["ImageTag"] == SHA and app["VpcId"] == fake_outputs()["VpcId"]
     for created in world.cfn.created.values():
         assert created["IncludeNestedStacks"] is True
         assert "CAPABILITY_AUTO_EXPAND" in created["Capabilities"]
         assert {t["Key"] for t in created["Tags"]} >= {"repo-name", "env-type"}
-    assert foundation["MigrationImageTag"].startswith("migrate-")
+    assert postgres["MigrationImageTag"].startswith("migrate-")
 
 
 def test_the_default_security_group_is_locked_and_named(world: World, aws_tree: Path) -> None:
@@ -179,7 +205,7 @@ def test_an_empty_foundation_change_set_is_skipped_and_the_rest_still_runs(world
     world.cfn.status[FOUNDATION] = "UPDATE_COMPLETE"
     world.cfn.changes["foundation"] = None
     result = run_deploy(world, aws_tree)
-    assert result.executed == {"foundation": False, "app": True}
+    assert result.executed == {"history": True, "foundation": False, "postgres": True, "app": True}
     assert "execute:foundation" not in world.events
     assert "delete_change_set:foundation" in world.events
     assert "foundation: no changes" in result.summary
@@ -209,6 +235,89 @@ def test_the_app_only_update_changes_nothing_in_the_foundation_parameters(world:
     )
     again = {p["ParameterKey"]: p["ParameterValue"] for p in second_world.cfn.created[FOUNDATION]["Parameters"]}
     assert first == again
+
+
+# -- two halves and the proof inputs (design section 6) -------------------------------------------
+
+
+def nested_resources(world: World) -> None:
+    """The nested stacks of the app root, as ListStackResources answers for them."""
+    names = ("Add", "Sub", "Mul", "Div", "History")
+    services = [("AWS::ECS::Service", f"Service{n}", f"service/{n.lower()}") for n in names]
+    services += [("AWS::ECS::TaskDefinition", f"TaskDefinition{n}", f"family/{n.lower()}:2") for n in names]
+    found = {
+        APP: [("AWS::CloudFormation::Stack", n, f"nested-{n}") for n in ("ServicesStack", "IngestionStack")],
+        "nested-ServicesStack": services,
+        "nested-IngestionStack": [("AWS::ECS::TaskDefinition", "TaskDefinition", "family/ingest:2")],
+    }
+    keys = ("ResourceType", "LogicalResourceId", "PhysicalResourceId")
+    world.cfn.list_stack_resources = lambda **kwargs: {  # type: ignore[method-assign]
+        "StackResourceSummaries": [dict(zip(keys, item, strict=True)) for item in found[kwargs["StackName"]]]
+    }
+
+
+@pytest.mark.parametrize("store", ["postgres", "dynamodb"])
+def test_the_two_halves_split_before_the_app_and_the_second_writes_the_proof_inputs(
+    world: World, aws_tree: Path, tmp_path: Path, store: str
+) -> None:
+    nested_resources(world)
+    folder = tmp_path / "tf" / "outputs"
+
+    def half(name: str) -> int:
+        arguments = ["deploy", "--env", "dev", "--half", name, "--proof-outputs", str(folder)]
+        return cfn_deploy.main(
+            arguments, environ=environ(DATA_STORE=store), factory=world.factory, runner=world.runner,
+            guard=world.guard, packager=world.packager, verifier=world.verifier, sleep=world.sleep, aws_root=aws_tree,
+        )  # fmt: skip
+
+    assert half("first") == 0
+    assert only(world.events, ("package:app", "wake:")) == [] and not folder.exists()
+    assert world.events[-1] == ("migration:run" if store == "postgres" else "push:ecr-fake-migrate")
+    done = len(world.events)
+    assert half("last") == 0
+    assert only(world.events[done:], ("execute:", "nat_on", "push:", "migration:")) == ["execute:app"]
+    read = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in folder.iterdir()}
+    assert read["cluster"]["cluster_arn"]["value"] == fake_outputs()["ClusterArn"]
+    assert read["storage"]["ingest_bucket_name"]["value"] == fake_outputs()["IngestBucketName"]
+    assert read["services"]["service_names"]["value"]["add"] == "service/add"
+    assert read["services"]["task_definition_arns"]["value"]["history"] == "family/history:2"
+    assert read["ingestion"]["task_definition_arn"]["value"] == "family/ingest:2"
+
+
+# -- wake-up after the app (design section 5) ---------------------------------------------------
+
+
+def stopped(world: World) -> None:
+    """The night schedules left every service at zero, and the app change set is empty."""
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "UPDATE_COMPLETE")
+    world.cfn.changes["app"] = None
+    world.ecs.desired = dict.fromkeys(world.ecs.desired, 0)
+    world.ecs.running = dict(world.ecs.desired)
+
+
+def test_a_dev_deploy_wakes_the_stopped_services_even_with_an_empty_app_change_set(
+    world: World, aws_tree: Path
+) -> None:
+    stopped(world)
+    result = run_deploy(world, aws_tree)
+    assert only(world.events, ("wake:",)) == [f"wake:{name}" for name in ("add", "sub", "mul", "div", "history")]
+    assert set(world.ecs.running.values()) == {1}
+    assert "services woken: 5" in result.summary
+
+
+def test_services_that_never_become_stable_time_out_after_a_bounded_wait(world: World, aws_tree: Path) -> None:
+    stopped(world)
+    world.ecs.starts_tasks = False
+    with pytest.raises(ScriptError, match="timed out waiting for the services"):
+        run_deploy(world, aws_tree)
+    assert world.sleeps.count(cfn_deploy.SERVICE_POLL_SECONDS) == cfn_deploy.SERVICE_MAX_POLLS
+
+
+def test_prod_wakes_nothing(tmp_path: Path, aws_tree: Path) -> None:
+    world = World(tmp_path, "prod")
+    world.ecs.desired = dict.fromkeys(world.ecs.desired, 0)
+    run_deploy(world, aws_tree, env="prod")
+    assert only(world.events, ("wake:",)) == []
 
 
 # -- the migration -----------------------------------------------------------------------------
@@ -258,7 +367,7 @@ def test_the_migration_task_runs_in_the_private_subnets_with_the_jobs_group(worl
     call = world.ecs.calls[0]
     outputs = fake_outputs()
     assert call["cluster"] == outputs["ClusterArn"]
-    assert call["taskDefinition"] == outputs["MigrateTaskDefinitionArn"]
+    assert call["taskDefinition"] == world.cfn.by_root["postgres"]["MigrateTaskDefinitionArn"]
     network = call["networkConfiguration"]["awsvpcConfiguration"]
     assert network["subnets"] == outputs["PrivateSubnetIds"].split(",")
     assert network["securityGroups"] == [outputs["JobSecurityGroupId"]]
@@ -300,8 +409,8 @@ def test_a_failed_integrity_check_deletes_the_change_set_and_stops(world: World,
             verifier=verifier,
             aws_root=aws_tree,
         )
-    assert "delete_change_set:foundation" in world.events
-    assert "execute:foundation" not in world.events
+    assert "delete_change_set:history" in world.events
+    assert only(world.events, ("execute:",)) == []
 
 
 def test_a_change_set_that_fails_for_another_reason_is_redacted(world: World, aws_tree: Path) -> None:
@@ -354,8 +463,7 @@ def test_rollback_complete_in_review_only_is_refused_without_deleting(world: Wor
 
 @pytest.mark.parametrize("mode", ["review-only", "evidence"])
 def test_the_review_modes_stop_after_the_change_sets(world: World, aws_tree: Path, mode: str) -> None:
-    world.cfn.status[FOUNDATION] = "UPDATE_COMPLETE"
-    world.cfn.status[APP] = "UPDATE_COMPLETE"
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "UPDATE_COMPLETE")
     result = run_deploy(world, aws_tree, mode=mode)
     assert subsequence(
         world.events,
@@ -364,6 +472,7 @@ def test_the_review_modes_stop_after_the_change_sets(world: World, aws_tree: Pat
             "create_change_set:foundation",
             "guard:foundation",
             "delete_change_set:foundation",
+            "delete_change_set:postgres",
             "package:app",
             "create_change_set:app",
             "guard:app",
@@ -372,7 +481,7 @@ def test_the_review_modes_stop_after_the_change_sets(world: World, aws_tree: Pat
     )
     assert only(world.events, ("execute:", "lock_sg", "nat_on", "ecr_login", "push:", "migration:", "policy:")) == []
     assert result.stopped_after == "change sets"
-    assert result.executed == {"foundation": False}
+    assert result.executed == dict.fromkeys(("history", "foundation", "postgres", "app"), False)
 
 
 def test_a_first_review_says_the_app_change_set_cannot_be_built(world: World, aws_tree: Path) -> None:
@@ -385,19 +494,20 @@ def test_a_first_review_says_the_app_change_set_cannot_be_built(world: World, aw
 
 
 def test_the_review_still_proves_the_environment_values_resolve(world: World, aws_tree: Path) -> None:
-    world.cfn.status[FOUNDATION] = "UPDATE_COMPLETE"
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "UPDATE_COMPLETE")
     with pytest.raises(ScriptError, match="COGNITO_APP_CLIENT_ID"):
         run_deploy(world, aws_tree, mode="review-only", variables=environ(COGNITO_APP_CLIENT_ID=""))
     assert "create_change_set:app" not in world.events
 
 
 def test_evidence_adds_count_lines_without_identifiers(world: World, aws_tree: Path) -> None:
-    world.cfn.status[FOUNDATION] = "UPDATE_COMPLETE"
-    world.cfn.status[APP] = "UPDATE_COMPLETE"
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "UPDATE_COMPLETE")
     result = run_deploy(world, aws_tree, mode="evidence")
     lines = [line for line in result.summary if line.startswith("evidence")]
     assert lines == [
+        "evidence history: Add=1; guard and nested template integrity passed",
         "evidence foundation: Add=1; guard and nested template integrity passed",
+        "evidence postgres: Add=1; guard and nested template integrity passed",
         "evidence app: Modify=1; guard and nested template integrity passed",
     ]
 
@@ -544,13 +654,19 @@ def test_prod_applies_termination_protection_and_the_listed_policies_to_roots_an
     world = World(tmp_path, "prod")
     run_deploy(world, aws_tree, env="prod")
     policy_events = only(world.events, ("termination_protection:", "policy:"))
+    postgres_events = [
+        "termination_protection:postgres",
+        f"policy:{world.cfn.postgres}",
+        "policy:postgres-DatabaseStack",
+        "policy:postgres-RotationStack",
+    ]
     assert policy_events == [
+        *postgres_events,
         "termination_protection:foundation",
         f"policy:{world.foundation}",
         "policy:foundation-SecurityStack",
         "policy:foundation-StorageStack",
-        "policy:foundation-DatabaseStack",
-        "policy:foundation-RotationStack",
+        *postgres_events,
         "termination_protection:app",
         f"policy:{world.app}",
         "policy:app-EdgeStack",
@@ -561,9 +677,20 @@ def test_prod_applies_termination_protection_and_the_listed_policies_to_roots_an
     assert json.loads(world.cfn.policies[world.app]) == app_policy
     assert json.loads(world.cfn.policies["nested-app-EdgeStack"]) == app_policy
     assert json.loads(world.cfn.policies[world.foundation]) == foundation_policy
-    assert json.loads(world.cfn.policies["nested-foundation-DatabaseStack"]) == foundation_policy
-    assert world.cfn.termination == {world.foundation: True, world.app: True}
+    postgres_policy = json.loads((templates / "stack-policy-postgres-prod.json").read_text())
+    assert json.loads(world.cfn.policies["nested-postgres-DatabaseStack"]) == postgres_policy
+    assert world.cfn.termination == {world.foundation: True, world.cfn.postgres: True, world.app: True}
     assert world.events[-1] == "policy:app-EdgeStack"
+
+
+def test_prod_protects_the_database_root_right_after_it_is_deployed(tmp_path: Path, aws_tree: Path) -> None:
+    world = World(tmp_path, "prod")
+    for _ in range(2):
+        run_deploy(world, aws_tree, env="prod", half="first")
+    assert world.cfn.termination == {world.cfn.postgres: True}
+    events = world.events
+    assert events.index("execute:postgres") < events.index("termination_protection:postgres")
+    assert events.index("policy:postgres-RotationStack") < events.index("migration:run")
 
 
 def test_a_policy_that_reads_back_different_fails_the_prod_deploy(tmp_path: Path, aws_tree: Path) -> None:
@@ -587,7 +714,7 @@ def rehearse(world: World, aws_tree: Path) -> list[str]:
 def test_the_rehearsal_sets_every_listed_nested_policy_reads_it_back_and_restores_allow_all(
     world: World, aws_tree: Path
 ) -> None:
-    world.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "CREATE_COMPLETE")
     lines = rehearse(world, aws_tree)
     labels = ["SecurityStack", "StorageStack", "DatabaseStack", "RotationStack", "EdgeStack"]
     assert lines == [f"{x}: prod policy set and read back" for x in labels] + [
@@ -599,7 +726,7 @@ def test_the_rehearsal_sets_every_listed_nested_policy_reads_it_back_and_restore
 
 
 def test_the_rehearsal_restores_allow_all_even_when_one_policy_is_refused(world: World, aws_tree: Path) -> None:
-    world.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "CREATE_COMPLETE")
     original = world.cfn.set_stack_policy
     calls: list[str] = []
 
@@ -616,7 +743,7 @@ def test_the_rehearsal_restores_allow_all_even_when_one_policy_is_refused(world:
     assert len(world.cfn.policies) == 5
 
 
-def test_the_rehearsal_is_dev_only_and_needs_both_stacks(world: World, aws_tree: Path) -> None:
+def test_the_rehearsal_is_dev_only_and_needs_every_stack(world: World, aws_tree: Path) -> None:
     with pytest.raises(ScriptError, match="only runs on dev"):
         cfn_deploy.check_nested_policy("prod", factory=world.factory, emit=Output(), aws_root=aws_tree)
     with pytest.raises(ScriptError, match="deploy dev first"):
@@ -624,14 +751,14 @@ def test_the_rehearsal_is_dev_only_and_needs_both_stacks(world: World, aws_tree:
 
 
 def test_a_nested_stack_missing_from_the_root_fails_the_rehearsal(world: World, aws_tree: Path) -> None:
-    world.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "CREATE_COMPLETE")
     world.cfn.nested[APP] = ["ServicesStack"]
     with pytest.raises(ScriptError, match="not found in the root stack: EdgeStack"):
         rehearse(world, aws_tree)
 
 
 def test_main_dispatches_the_rehearsal(world: World, aws_tree: Path) -> None:
-    world.cfn.status = {FOUNDATION: "CREATE_COMPLETE", APP: "CREATE_COMPLETE"}
+    world.cfn.status = dict.fromkeys(world.cfn.kinds, "CREATE_COMPLETE")
     assert cfn_deploy.main(["check-nested-policy", "--env", "dev"], factory=world.factory, aws_root=aws_tree) == 0
     assert cfn_deploy.main(["check-nested-policy", "--env", "prod"], factory=world.factory, aws_root=aws_tree) == 1
 
@@ -656,9 +783,9 @@ def test_the_change_set_name_is_valid_and_bounded() -> None:
     assert cfn_deploy._change_set_name({}, "app").startswith("deploy-app-local-")
 
 
-def test_the_fake_foundation_outputs_cover_the_registry() -> None:
+def test_the_fake_outputs_cover_the_registry() -> None:
     registry = json.loads((REAL_AWS / "cloudformation" / "templates" / "stacks.json").read_text())
-    assert set(fake_outputs()) == set(registry["roots"]["foundation"]["outputs"])
+    assert set(fake_outputs()) == {key for root in registry["roots"].values() for key in root.get("outputs", [])}
 
 
 # -- the real guard inside the deploy ------------------------------------------------------------

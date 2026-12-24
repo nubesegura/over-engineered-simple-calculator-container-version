@@ -206,7 +206,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "ecs-task",
         "title": "Migration task",
         "sub": "deploy step",
-        "detail": "MigrateTaskDefinition (cluster.yaml). The deploy script starts it once per deploy with the job group, the private subnets and no public address (aws/scripts/cfn_deploy.py, run_migration). It applies the SQL migrations as the master user.",
+        "detail": "MigrateTaskDefinition (migration.yaml). The deploy script starts it once per deploy with the job group, the private subnets and no public address (aws/scripts/cfn_deploy.py, run_migration). It applies the SQL migrations as the master user.",
     },
     "ing": {
         "x": 528,
@@ -226,7 +226,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "lambda-function",
         "title": "Rotation function",
         "sub": "Lambda in the VPC",
-        "detail": "fnc-useast2-oecalc-ecs-db-rotation-<env> (rotation.yaml). Runs in the private subnets with the job group. Secrets Manager invokes it to rotate the application user with alternating users (ADR 0004).",
+        "detail": "fnc-useast2-oecalc-ecs-db-rotation-<env> (rotation.yaml, root postgres: only with the postgres data store). Runs in the private subnets with the job group. Secrets Manager invokes it to rotate the application user with alternating users (ADR 0004).",
     },
     "redis": {
         "x": 858,
@@ -236,7 +236,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "elasticache-for-redis",
         "title": "Redis cache",
         "sub": "ElastiCache, TLS, 6379",
-        "detail": "ecc-useast2-oecalc-ecs-<env> (cache.yaml): one node, encryption in transit. Uses the cache group: reachable on 6379 from the svc group only.",
+        "detail": "ecc-useast2-oecalc-ecs-<env> (cache.yaml, root postgres: only with the postgres data store): one node, encryption in transit. Uses the cache group: reachable on 6379 from the svc group only.",
     },
     "rds": {
         "x": 858,
@@ -246,7 +246,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "rds",
         "title": "PostgreSQL",
         "sub": "RDS, TLS required, 5432",
-        "detail": "rds-useast2-oecalc-ecs-<env> (database.yaml): Single-AZ, not publicly accessible, rds.force_ssl=1. Uses the db group: reachable on 5432 from the svc and job groups only.",
+        "detail": "rds-useast2-oecalc-ecs-<env> (database.yaml, root postgres: only with the postgres data store): Single-AZ, not publicly accessible, rds.force_ssl=1. Uses the db group: reachable on 5432 from the svc and job groups only.",
     },
     "def": {
         "x": 1150,
@@ -280,7 +280,7 @@ NODES: dict[str, dict[str, Any]] = {
         "icon": "vpc-endpoints",
         "title": "S3 endpoint",
         "sub": "gateway type",
-        "detail": "vpce-useast2-oecalc-ecs-s3-<env> (network.yaml S3Endpoint): a gateway endpoint attached to the private route table. S3 traffic (ECR image layers and the ingestion bucket) takes it instead of the NAT. It has no security group; the sender's 443 egress rule still applies.",
+        "detail": "vpce-useast2-oecalc-ecs-s3-<env> (network.yaml S3Endpoint): a gateway endpoint attached to the private route table. S3 traffic (ECR image layers and the ingestion bucket) takes it instead of the NAT. It has no security group; the sender's 443 egress rule still applies. With DATA_STORE=dynamodb a second gateway endpoint (DynamoDbEndpoint, not drawn) on the same route table carries the history table traffic under the same rule.",
     },
     "sm": {
         "x": 253,

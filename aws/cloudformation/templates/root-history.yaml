@@ -1,0 +1,154 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  History root stack of the calculator container backend: the DynamoDB history table with its own customer
+  managed key and alias. It exists only in dev, depends on no other stack and is in no delete path.
+
+Parameters:
+  EnvironmentType:
+    Type: String
+    Description: Environment type (dev or prod); always the last segment of every resource name
+    AllowedValues: [dev, prod]
+
+  Context:
+    Type: String
+    Description: Workload context acronym shared by every resource of the project
+    AllowedPattern: ^[a-z][a-z0-9]{1,15}$
+
+  StrippedRegion:
+    Type: String
+    Description: Region without dashes, used in resource names (for example useast2)
+    AllowedPattern: ^[a-z]{2}[a-z0-9]{4,12}$
+
+# The three resources stay when the stack is deleted; they are removed only when the operation that creates
+# them rolls back. UpdateReplacePolicy has no RetainExceptOnCreate value, so it is Retain.
+Resources:
+  HistoryKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "CMK of the ${Context} ecs history table (${EnvironmentType})"
+      Enabled: true
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: !Sub "kms-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+        Statement:
+          # Administration: team key-admin actions (no kms:*).
+          - Sid: KeyAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Describe*
+              - kms:PutKeyPolicy
+              - kms:Create*
+              - kms:Update*
+              - kms:Enable*
+              - kms:RevokeGrant
+              - kms:List*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:RetireGrant
+              - kms:RotateKeyOnDemand
+            Resource: "*"
+          # Usage: IAM policies of this account grant data-plane use, only through DynamoDB in the Region.
+          - Sid: KeyUsageByAccountPrincipals
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService:
+                  - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+          - Sid: KeyGrantsForAwsResources
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: kms:CreateGrant
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService:
+                  - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+              Bool:
+                kms:GrantIsForAWSResource: "true"
+          - Sid: AwsServiceProducers
+            Effect: Allow
+            Principal:
+              Service:
+                - dynamodb.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Tags:
+        - Key: Name
+          Value: !Sub "kms-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+
+  HistoryKeyAlias:
+    Type: AWS::KMS::Alias
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      AliasName: !Sub "alias/kms-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+      TargetKeyId: !Ref HistoryKey
+
+  # Created last: its deletion protection would block the rollback of a creation that failed after it.
+  HistoryTable:
+    Type: AWS::DynamoDB::Table
+    DependsOn: HistoryKeyAlias
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "tb-${StrippedRegion}-${Context}-ecs-history-${EnvironmentType}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: 35
+      DeletionProtectionEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !GetAtt HistoryKey.Arn
+
+Outputs:
+  HistoryTableName:
+    Description: Name of the history table
+    Value: !Ref HistoryTable
+
+  HistoryTableArn:
+    Description: ARN of the history table
+    Value: !GetAtt HistoryTable.Arn
+
+  HistoryKmsKeyArn:
+    Description: ARN of the key of the history table
+    Value: !GetAtt HistoryKey.Arn

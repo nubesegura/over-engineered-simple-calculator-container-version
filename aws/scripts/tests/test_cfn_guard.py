@@ -183,7 +183,7 @@ def policy_change(*extra: dict[str, Any], name: str = "MasterSecretPolicy") -> d
 
 def test_the_master_secret_policy_replacement_is_allowed_only_for_the_secret_arn_parameter() -> None:
     cfn = GuardCfn()
-    nested(cfn, {"ClusterStack": [policy_change()]})
+    nested(cfn, {"MigrationStack": [policy_change()]})
     check(cfn)
     assert cfn.deleted == []
 
@@ -201,18 +201,18 @@ def test_the_master_secret_policy_replacement_is_allowed_only_for_the_secret_arn
 )
 def test_the_master_secret_policy_replacement_with_another_cause_is_refused(extra: dict[str, Any]) -> None:
     cfn = GuardCfn()
-    nested(cfn, {"ClusterStack": [policy_change(extra)]})
+    nested(cfn, {"MigrationStack": [policy_change(extra)]})
     assert len(refused(cfn)) == 1
 
 
 def test_the_master_secret_policy_replacement_without_details_is_refused() -> None:
     cfn = GuardCfn()
     entry = change("Modify", "MasterSecretPolicy", POLICY, "True")
-    nested(cfn, {"ClusterStack": [entry]})
+    nested(cfn, {"MigrationStack": [entry]})
     assert len(refused(cfn)) == 1
 
 
-@pytest.mark.parametrize(("stack", "name"), [("OtherStack", "MasterSecretPolicy"), ("ClusterStack", "AnotherPolicy")])
+@pytest.mark.parametrize(("stack", "name"), [("OtherStack", "MasterSecretPolicy"), ("MigrationStack", "AnotherPolicy")])
 def test_the_master_secret_policy_rule_does_not_cover_another_stack_or_resource(stack: str, name: str) -> None:
     cfn = GuardCfn()
     nested(cfn, {stack: [policy_change(name=name)]})

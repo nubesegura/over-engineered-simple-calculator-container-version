@@ -1,6 +1,6 @@
 """Resource inventory of the CloudFormation templates, for the draw.io builders (layers and components).
 
-Reads aws/cloudformation/templates/stacks.json (two roots, each with nested stacks in deploy order), every nested
+Reads aws/cloudformation/templates/stacks.json (the roots in deploy order with their nested stacks), every nested
 template and the dev parameter file, and returns, per nested stack, every resource with its type, its condition
 and the deployed name pattern (<env> and <account-id> placeholders, never a real identifier). Needs PyYAML.
 """
@@ -31,6 +31,7 @@ NAME_KEYS = (
     "LogGroupName",
     "FunctionName",
     "TopicName",
+    "TableName",
     "AliasName",
     "DBInstanceIdentifier",
     "DBSubnetGroupName",

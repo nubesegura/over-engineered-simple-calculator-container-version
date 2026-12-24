@@ -11,7 +11,7 @@ from typing import Any
 
 import cfn_package
 from fakes import FakeFactory, client_error, completed
-from support import fake_outputs
+from support import OUTPUT_ROOTS, fake_outputs, root_outputs
 
 FOUNDATION = "stk-useast2-oecalc-ecs-foundation-dev"
 APP = "stk-useast2-oecalc-ecs-app-dev"
@@ -20,17 +20,22 @@ STACK_TYPE = "AWS::CloudFormation::Stack"
 
 
 class FakeStackCfn:
-    """Two root stacks with change sets, executions, outputs, nested stacks and stack policies."""
+    """One stack per root with change sets, executions, outputs, nested stacks and stack policies."""
 
     def __init__(self, events: list[str], foundation: str, app: str) -> None:
         self.events = events
         self.foundation, self.app = foundation, app
-        self.kinds = {foundation: "foundation", app: "app"}
-        self.status: dict[str, str | None] = {foundation: None, app: None}
-        self.outputs: dict[str, str] = fake_outputs()
+        self.history = foundation.replace("-foundation-", "-history-")
+        self.postgres = foundation.replace("-foundation-", "-postgres-")
+        self.kinds = {self.history: "history", foundation: "foundation", self.postgres: "postgres", app: "app"}
+        self.status: dict[str, str | None] = dict.fromkeys(self.kinds)
+        self.by_root = {root: fake_outputs(root_outputs(root)) for root in OUTPUT_ROOTS}
+        self.outputs: dict[str, str] = self.by_root["foundation"]
         self.app_outputs = {"LoadBalancerDnsName": "alb-fake-0001.us-east-2.elb.amazonaws.com"}
         # kind -> list of (action, logical id, type, replacement) of the root change set; None = no changes
         self.changes: dict[str, list[tuple[str, str, str, str]] | None] = {
+            "history": [("Add", "HistoryTable", "AWS::DynamoDB::Table", "False")],
+            "postgres": [("Add", "DatabaseStack", "AWS::CloudFormation::Stack", "False")],
             "foundation": [("Add", "NetworkStack", "AWS::EC2::Subnet", "False")],
             "app": [("Modify", "TaskDefinitionAdd", "AWS::ECS::TaskDefinition", "True")],
         }
@@ -40,8 +45,9 @@ class FakeStackCfn:
         self.termination: dict[str, bool] = {}
         self.policies: dict[str, str] = {}
         self.policy_error: dict[str, str] = {}
-        self.nested = {
-            foundation: ["SecurityStack", "StorageStack", "DatabaseStack", "RotationStack", "NetworkStack"],
+        self.nested: dict[str, list[str]] = {
+            foundation: ["SecurityStack", "StorageStack", "NetworkStack"],
+            self.postgres: ["DatabaseStack", "RotationStack"],
             app: ["EdgeStack", "ServicesStack"],
         }
         self.in_progress_polls = 1
@@ -65,7 +71,8 @@ class FakeStackCfn:
         if status == "DELETE_COMPLETE":
             self.status[name] = None
             raise client_error("ValidationError", f"Stack with id {name} does not exist", "DescribeStacks")
-        values = self.outputs if name == self.foundation else self.app_outputs
+        kind = self.kinds[name]
+        values = {**self.by_root, "foundation": self.outputs, "app": self.app_outputs}[kind]
         stack = {
             "StackName": name,
             "StackStatus": status,
@@ -221,6 +228,34 @@ class FakeEcs:
         self.polls_before_stop = 1
         self.calls: list[dict[str, Any]] = []
         self._described = 0
+        names = ("add", "sub", "mul", "div", "history")
+        self.desired = {f"arn:aws:ecs:us-east-2:123456789012:service/fake/{name}": 1 for name in names}
+        self.running = dict(self.desired)
+        self.starts_tasks = True
+
+    def list_services(self, **kwargs: Any) -> dict[str, Any]:
+        return {"serviceArns": list(self.desired)}
+
+    def describe_services(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "services": [
+                {
+                    "serviceArn": arn,
+                    "desiredCount": self.desired[arn],
+                    "runningCount": self.running[arn],
+                    "deployments": [{}],
+                }
+                for arn in kwargs["services"]
+            ]
+        }
+
+    def update_service(self, **kwargs: Any) -> dict[str, Any]:
+        arn = kwargs["service"]
+        self.events.append(f"wake:{arn.rsplit('/', 1)[1]}")
+        self.desired[arn] = kwargs["desiredCount"]
+        if self.starts_tasks:
+            self.running[arn] = kwargs["desiredCount"]
+        return {}
 
     def run_task(self, **kwargs: Any) -> dict[str, Any]:
         self.events.append("migration:run")

@@ -1,10 +1,13 @@
-"""Assembly of the parameters and stack tags of one root stack (foundation or app).
+"""Assembly of the parameters and stack tags of one root stack.
 
-Static values and tags come from `cloudformation/parameters/<env>-us-east-2.json`, one file for both roots:
+Static values and tags come from `cloudformation/parameters/<env>-us-east-2.json`, one file for every root:
 each root receives only the keys its template declares (CloudFormation refuses an undeclared key). Run-time
-values come from the environment (`SUPPORT_EMAIL`, `COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID`) or from the
-caller (image tags). The app root also receives the foundation root outputs as typed parameters (same names), the
-regional web ACL ARN of prod (SSM name in the registry) and the SSM name of the ALB access-logs bucket.
+values come from the environment (`SUPPORT_EMAIL`, `COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID`,
+`DATA_STORE`) or from the caller (image tags). The app root also receives the outputs of the other roots as typed
+parameters (same names; those of the data store not in use arrive empty), the
+regional web ACL ARN of prod (SSM name in the registry) and the SSM name of the ALB access-logs bucket. The
+history and postgres roots receive the file values and the outputs they declare; the root that declares
+`MigrationImageTag` also receives that tag.
 
 Every value that holds an id or an address is masked before it is used. Every refusal names a variable, a
 parameter or an error code, never a value.
@@ -23,7 +26,6 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from iac_common import (
     AWS_ROOT,
-    ROOTS,
     ClientFactory,
     ScriptError,
     environment_entry,
@@ -31,6 +33,7 @@ from iac_common import (
     load_template,
     read_json_object,
     read_registry,
+    root_names,
 )
 from mask import Masker
 
@@ -40,6 +43,19 @@ REQUIRED_TAGS = ("team-owner", "project-name", "app-name", "repo-name", "env-typ
 WEB_ACL_ARN = re.compile(r"^arn:aws:wafv2:us-east-2:[0-9]{12}:regional/webacl/.+$")
 IMAGE_TAG = re.compile(r"^[A-Za-z0-9._-]+$")
 MIGRATION_TAG = re.compile(r"^migrate-[A-Za-z0-9._-]+$")
+DATA_STORES = ("postgres", "dynamodb")
+# App parameters that only one data store fills. The table name is not here: dev passes it in both modes.
+STORE_PARAMETERS = {
+    "postgres": (
+        "DbEndpointAddress",
+        "DbPort",
+        "DbName",
+        "AppSecretArn",
+        "RedisEndpointAddress",
+        "RedisPort",
+    ),
+    "dynamodb": ("HistoryTableArn", "HistoryKmsKeyArn"),
+}
 NO_WAF_SUMMARY = "prod without WAF (ALB-WAF-PROD)"
 NO_ALERTS_SUMMARY = "SUPPORT_EMAIL is empty: no alert subscription"
 ALB_LOGS_OFF_SUMMARY = "ALB access logs off (ALB-LOGS-OFF)"
@@ -52,6 +68,16 @@ class Assembly:
     parameters: dict[str, str]
     tags: dict[str, str]
     summary: list[str]
+
+
+def data_store(environ: Mapping[str, str], env: str) -> str:
+    """The data store of `DATA_STORE` (postgres when unset); dynamodb exists in dev only."""
+    store = environ.get("DATA_STORE", "").strip() or "postgres"
+    if store not in DATA_STORES:
+        raise ScriptError(f"DATA_STORE must be one of {', '.join(DATA_STORES)}")
+    if store == "dynamodb" and env != "dev":
+        raise ScriptError("DATA_STORE=dynamodb is only available for dev")
+    return store
 
 
 def declared_parameters(template: Path) -> dict[str, bool]:
@@ -113,9 +139,7 @@ def _web_acl_arn(
     return value, []
 
 
-def _foundation_runtime(
-    env: str, environ: Mapping[str, str], masker: Masker, migration_tag: str
-) -> tuple[dict[str, str], list[str]]:
+def _foundation_runtime(env: str, environ: Mapping[str, str], masker: Masker) -> tuple[dict[str, str], list[str]]:
     email = environ.get("SUPPORT_EMAIL", "").strip()
     masker.mask(email, always=True)
     if not email and env == "prod":
@@ -123,9 +147,7 @@ def _foundation_runtime(
         raise ScriptError("SUPPORT_EMAIL is empty: prod requires an alert subscriber")
     if email.casefold() == EXAMPLE_ALERT_ADDRESS:
         raise ScriptError("SUPPORT_EMAIL is the example alert address of the template")
-    if not MIGRATION_TAG.match(migration_tag):
-        raise ScriptError("the migration image tag is empty or malformed")
-    return {"AlertEmail": email, "MigrationImageTag": migration_tag}, ([] if email else [NO_ALERTS_SUMMARY])
+    return {"AlertEmail": email}, ([] if email else [NO_ALERTS_SUMMARY])
 
 
 def _app_runtime(
@@ -174,12 +196,12 @@ def assemble(
     aws_root: Path = AWS_ROOT,
 ) -> Assembly:
     """Validate the run-time inputs and return the parameters and tags of one root of one environment."""
-    if root not in ROOTS:
-        raise ScriptError(f"unknown root '{root}' (expected one of {', '.join(ROOTS)})")
     # Masks first: whatever happens next, no later line can leak these values.
     masker.mask_many((environ.get(variable, "") for variable in (*COGNITO_VALUES, "SUPPORT_EMAIL")), always=True)
     registry = read_registry(aws_root)
     entry = environment_entry(registry, env)
+    if root not in root_names(entry):
+        raise ScriptError(f"unknown root '{root}' (expected one of {', '.join(root_names(entry))})")
     cloudformation = aws_root / "cloudformation"
     parameter_file = read_json_object(cloudformation / str(entry["parameters"]), "parameter file")
     file_parameters = parameter_file.get("Parameters")
@@ -190,10 +212,12 @@ def assemble(
     template = cloudformation / str((registry.get("roots") or {}).get(root, {}).get("template", ""))
     declared = declared_parameters(template)
 
+    handed = {name: value for name, value in (outputs or {}).items() if name in declared}
     if root == "foundation":
-        runtime, summary = _foundation_runtime(env, environ, masker, migration_tag)
-        handed: dict[str, str] = {}
-    else:
+        runtime, summary = _foundation_runtime(env, environ, masker)
+        handed = {}
+    elif root == "app":
+        store = data_store(environ, env)
         runtime, summary = _app_runtime(
             env,
             environ=environ,
@@ -204,8 +228,15 @@ def assemble(
             image_tag=image_tag,
             outputs=outputs,
         )
-        handed = {name: value for name, value in (outputs or {}).items() if name in declared}
-        masker.mask_outputs(handed)
+        unused = (name for other, names in STORE_PARAMETERS.items() if other != store for name in names)
+        runtime |= dict.fromkeys(unused, "") | {"DataStore": store}
+    else:
+        runtime, summary = {}, []
+    if "MigrationImageTag" in declared:
+        if not MIGRATION_TAG.match(migration_tag):
+            raise ScriptError("the migration image tag is empty or malformed")
+        runtime["MigrationImageTag"] = migration_tag
+    masker.mask_outputs(handed)
 
     parameters = {name: str(value) for name, value in file_parameters.items() if name in declared}
     parameters.update(handed)

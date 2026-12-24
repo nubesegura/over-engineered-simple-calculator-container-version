@@ -83,7 +83,7 @@ OPS = ("add", "sub", "mul", "div", "hist")
 # Shared texts of nodes that appear in several scenes.
 T_BROWSER = "The web page of the webpage repository (other repository), running in the browser. It sends the Cognito ID token of the signed-in user in the Authorization header."
 T_COG = "User pool of the webpage repository. Its pool id and app client id reach this repository as the GitHub environment variables COGNITO_USER_POOL_ID and COGNITO_APP_CLIENT_ID (never printed). The load balancer downloads the public keys (JWKS) of the pool over 443."
-T_ALB = "alb-useast2-oecalc-ecs-api-<env> (edge nested stack), internet-facing in the two public subnets, IPv4. HTTPS 443 with ELBSecurityPolicy-TLS13-1-2-2021-06 and the shared-resources certificate named by /oecalc/<env>/api-certificate-arn; HTTP 80 only redirects (301). Two rules per service: preflight (OPTIONS, no token) and token (jwt-validation, then forward over HTTPS to port 8443). Anything else: a JSON 404. Drops invalid header fields; access logs off until the account add-ons offer a log bucket; deletion protection in prod."
+T_ALB = "alb-useast2-oecalc-ecs-api-<env> (edge nested stack), internet-facing in the two public subnets, IPv4. HTTPS 443 with ELBSecurityPolicy-TLS13-1-2-2021-06 and the shared-resources certificate named by /oecalc/<env>/api-certificate-arn; HTTP 80 only redirects (301). Two rules per service: preflight (OPTIONS, no token) and token (jwt-validation, then forward over HTTPS to port 8443). Anything else: a JSON 404. Drops invalid header fields; access logs to the log bucket of the account add-ons; deletion protection in prod."
 T_NAT = "nat-useast2-oecalc-ecs-<env> in public subnet a with the fixed Elastic IP eip-useast2-oecalc-ecs-nat-<env>. Created and deleted by the scheduler function, so no stack owns it: in dev at 08:00 and 22:00 (America/Panama); in prod the schedules are disabled and every deploy turns it on, so it stays on. Private tasks reach ECR, Secrets Manager, SNS and CloudWatch Logs through it; S3 goes through the free gateway endpoint."
 T_SEC = "sm-useast2-oecalc-ecs-app-<env> (rotation nested stack, KMS): credential of the limited database user calc_app, alternating with calc_app_clone, rotated every 3 days. The task roles of the services and of the ingest job may read this secret and nothing else from Secrets Manager; tasks get only its ARN. No VPC endpoint: the API is reached through the NAT."
 T_DB = "rds-useast2-oecalc-ecs-<env> (database nested stack): PostgreSQL 17, db.t4g.micro, gp3 20 GB, Single-AZ (owner-accepted), encrypted with the environment key, rds.force_ssl=1, private subnets. Port 5432 only from the services and jobs security groups. Master password managed by RDS in Secrets Manager (custom master user)."
@@ -231,7 +231,7 @@ edge(
 )
 scene(
     "1. API request",
-    "A calculation from the browser to the cache and the database and back. The DNS record and the user pool belong to other repositories; everything else is built here.",
+    "A calculation with the postgres data store (default), from the browser to the cache and the database and back (scene 8 shows the DynamoDB store). The DNS record and the user pool belong to other repositories; everything else is built here.",
     [
         step(
             "The browser looks up the API name",
@@ -500,7 +500,7 @@ edge(
 )
 scene(
     "2. CSV ingestion",
-    "A CSV file dropped in the bucket becomes rows in the database through an event-driven Fargate task; rejected files and failures reach the support mailbox.",
+    "A CSV file dropped in the bucket becomes rows in the database (postgres store; scene 8 for DynamoDB) through an event-driven Fargate task; rejected files and failures reach the support mailbox.",
     [
         step(
             "A CSV lands under incoming/",
@@ -781,7 +781,7 @@ edge(
 )
 scene(
     "4. Internal failure",
-    "What happens when a dependency fails: the cache fails open, the database fails the request with a 500 and an alert, and CloudWatch alarms watch the edge, the targets and the database.",
+    "What happens when a dependency of the postgres store fails: the cache fails open, the database fails the request with a 500 and an alert, and CloudWatch alarms watch the edge, the targets and the database.",
     [
         step(
             "The cache is down: the request still works",
@@ -1067,7 +1067,7 @@ node(
     "secrets-manager",
     "Secrets Manager",
     "two secrets",
-    "The application secret (rotation nested stack, rotated by the function) and the master secret created by RDS (managed rotation every 3 days; its policy, in the cluster nested stack, denies reads except to the migrate task role, the rotation function role and the account root).",
+    "The application secret (rotation nested stack, rotated by the function) and the master secret created by RDS (managed rotation every 3 days; its policy, in the migration nested stack, denies reads except to the migrate task role, the rotation function role and the account root).",
 )
 node(
     "o_rot",
@@ -1199,7 +1199,7 @@ scene(
         ),
         step(
             "Night: no way out",
-            "Until 08:00 the private subnets of dev have no internet route: a task that starts cannot pull its image, and a connection that needs a fresh secret fails (no interface endpoints, owner-accepted). Running tasks keep their pool, and their logs never block (non-blocking log driver).",
+            "From 22:00 to 08:00 the private subnets of dev have no internet route: a task that starts cannot pull its image, and a connection that needs a fresh secret fails (no interface endpoints, owner-accepted). The five services are already at 0 tasks since 21:50 (night stop, scene 9).",
             flow=["!o_task_nat"],
             nodes={"o_task": {"badge": "NO EGRESS", "bk": "warn"}},
         ),
@@ -1234,9 +1234,9 @@ node(
     R(56),
     "ops",
     "cloudformation",
-    "Two root stacks",
+    "Root stacks",
     "CloudFormation",
-    "stk-useast2-oecalc-ecs-foundation-<env> and stk-useast2-oecalc-ecs-app-<env>, each with nested stacks, deployed by aws/scripts/cfn_deploy.py through change sets that include the nested stacks. The guard refuses any Remove or replacement except a task definition (and the master secret policy when only its ARN parameter changes); a VPC, subnet or security group is never removed or replaced. Prod adds termination protection and stack policies. Terraform in aws/terraform is an offline reference only.",
+    "stk-useast2-oecalc-ecs-{history,foundation,postgres,app}-<env> (history in dev only, with no nested stack), deployed by aws/scripts/cfn_deploy.py through change sets that include the nested stacks. The guard refuses any Remove or replacement except a task definition (and the master secret policy when only its ARN parameter changes); a VPC, subnet or security group is never removed or replaced. Prod adds termination protection and stack policies. This CloudFormation definition was never deployed: dev runs the same resources with Terraform (aws/terraform).",
 )
 node(
     "g_fn",
@@ -1264,7 +1264,7 @@ node(
     "ecs-task",
     "migrate task",
     "one-off, Fargate",
-    "Task definition ecst-useast2-oecalc-ecs-migrate-<env> (cluster nested stack), image migrate-<content hash> from ecr-useast2-oecalc-ecs-migrate-<env>, jobs security group. Applies the SQL files of aws/src/backend/migrations with the master credential, then sets the password of the application user. Log group lg-useast2-oecalc-ecs-migrate-<env>.",
+    "Task definition ecst-useast2-oecalc-ecs-migrate-<env> (migration nested stack), image migrate-<content hash> from ecr-useast2-oecalc-ecs-migrate-<env>, jobs security group. Applies the SQL files of aws/src/backend/migrations with the master credential, then sets the password of the application user. Log group lg-useast2-oecalc-ecs-migrate-<env>.",
 )
 node("g_db", D(372), "data", "rds", "PostgreSQL 17", "schema migrated", T_DB)
 node(
@@ -1301,7 +1301,7 @@ edge(
     "g_role",
     "g_iac",
     "control",
-    "foundation, app",
+    "root stacks",
     fromSide="t",
     toSide="l",
     fromAt=0.3,
@@ -1434,21 +1434,21 @@ edge(
 edge("g_alb_svc", "g_alb", "g_svc", "call", "", fromSide="r", toSide="l", fromAt=0.143, toAt=0.857)
 scene(
     "7. Release",
-    "A manual run of Deploy DEV (develop) or Deploy PROD (main), or a push when DEPLOY_ON_PUSH is 'true': CI, offline builds, front checks, the foundation root, NAT on, images, the database migration, the app root and a smoke test.",
+    "A manual run of Deploy DEV (develop) or Deploy PROD (main), or a push when DEPLOY_ON_PUSH is 'true': CI, offline builds, front checks, the history root (dev), the foundation root, NAT on, images, with postgres its root and the database migration, the app root and a smoke test.",
     [
         step(
             "CI first, then one deploy job",
-            "Deploy DEV or Deploy PROD runs CI, then the reusable deploy.yml in the GitHub environment of the same name. It checks the IaC selector, the branch (develop for dev, main for prod) and the mode, then builds both roots with sam build and the seven arm64 images, all before any AWS credential exists.",
+            "Deploy DEV or Deploy PROD runs CI, then the reusable deploy.yml in the GitHub environment of the same name. It checks the IaC selector, the branch (develop for dev, main for prod) and the mode, then builds the roots with sam build and the seven arm64 images, all before any AWS credential exists.",
             pulse=["g_gh"],
         ),
         step(
             "Short-lived AWS access and front checks",
-            "The job assumes the deploy role with OIDC for one hour and verifies the account. Read-only front checks: permissions boundary, certificate ISSUED, Cognito values present, artifacts bucket, names free, no dev start shortly before the NAT off time, and the prod gates.",
+            "The job assumes the deploy role with OIDC for one hour and verifies the account. Read-only front checks: permissions boundary, certificate ISSUED, Cognito values present, artifacts bucket, names free, the history table owned by one tool, no dev start shortly before the NAT off time, and the prod gates.",
             flow=["g_gh_role"],
         ),
         step(
             "Foundation root",
-            "The script packages the foundation root, creates one change set with its nine nested stacks, passes the guard and executes it (an empty change set is skipped). It then empties and tags the VPC default security group. review-only and evidence stop after the change sets.",
+            "In dev the history root goes first. The script then packages the foundation root, creates one change set with its six nested stacks, passes the guard and executes it (an empty change set is skipped). It then empties and tags the VPC default security group. review-only and evidence stop after the change sets.",
             flow=["g_role_iac"],
         ),
         step(
@@ -1463,12 +1463,12 @@ scene(
         ),
         step(
             "The database is migrated",
-            "A one-off Fargate task reads both secrets, applies the SQL migrations with the master credential and sets the application user password. Only the exit code and the stop reason are printed; any exit code other than 0 stops the release before the services change.",
+            "Only with postgres: after the postgres root, a one-off Fargate task reads both secrets, applies the SQL migrations with the master credential and sets the application user password. Only the exit code and the stop reason are printed; any exit code other than 0 stops the release before the services change.",
             flow=["g_role_mig", "g_mig_sec", "~g_mig_sec", "g_mig_db"],
         ),
         step(
             "App root",
-            "The app change set gets the masked foundation outputs as typed parameters: edge, services, ingestion and alarms. The services get new task definition revisions and ECS replaces their tasks, with rollback armed. Prod adds termination protection and stack policies.",
+            "The app change set gets the masked outputs of the other roots (database and cache, or the history table) as typed parameters: edge, services, ingestion, alarms and, in dev, night stop. The services get new task definition revisions and ECS replaces their tasks, with rollback armed. In dev the script then wakes services stopped by the night stop. Prod adds termination protection and stack policies.",
             flow=["g_role_svc", "g_svc_db"],
         ),
         step(
@@ -1480,6 +1480,278 @@ scene(
             "Smoke test",
             "The runner calls the API host name straight at this load balancer (curl --connect-to): POST without a token must get 401 and the preflight 204 or 200 with the allowed origin, within 10 tries. In dev a deploy then rehearses the prod nested stack policies.",
             flow=["g_gh_alb", "g_alb_svc", "~g_alb_svc", "~g_gh_alb"],
+        ),
+    ],
+)
+
+# =====================================================================================================
+# 8. DynamoDB store (dev only)
+# =====================================================================================================
+begin("dynamo")
+node("d_br", OUT(372), "client", "client-light", "Browser", "with ID token", T_BROWSER)
+node(
+    "d_alb", {**A(200), "h": 400}, "edge", "alb", "Load balancer", "ALB, HTTPS 443\n10 rules", T_ALB
+)
+node(
+    "d_calc",
+    NS(0),
+    "compute",
+    "ecs-task",
+    "4 services",
+    "add sub mul div",
+    "The four calculation services. With DATA_STORE=dynamodb their task role has dynamodb:PutItem on the history table and kms:Decrypt on its key through DynamoDB; no database, cache or secret variable.",
+)
+node(
+    "d_hist",
+    NS(2),
+    "compute",
+    "ecs-task",
+    "history service",
+    "1 Fargate task",
+    "The history service. With DATA_STORE=dynamodb its task role has dynamodb:Query on the table and kms:Decrypt on its key through DynamoDB.",
+)
+node(
+    "d_ing",
+    NS(4),
+    "compute",
+    "ecs-task",
+    "Ingest task",
+    "one per CSV",
+    "The one-off ingest task. With DATA_STORE=dynamodb its task role has dynamodb:PutItem on the table and kms:Decrypt on its key.",
+)
+node(
+    "d_ep",
+    D(372),
+    "edge",
+    "vpc-endpoints",
+    "DynamoDB",
+    "gateway endpoint",
+    "vpce-useast2-oecalc-ecs-dynamodb-<env> (network nested stack): a gateway endpoint on the private route table, so table traffic does not use the NAT gateway. Declared in prod too, where nothing uses it.",
+)
+node(
+    "d_tb",
+    R(372),
+    "data",
+    "dynamodb-table",
+    "History table",
+    "DynamoDB, dev",
+    "tb-useast2-oecalc-ecs-history-<env> (history root, dev only): on demand, keys pk and sk, point-in-time recovery of 35 days, deletion protection.",
+)
+node(
+    "d_key",
+    R(520),
+    "auth",
+    "kms",
+    "History key",
+    "KMS, table only",
+    "alias/kms-useast2-oecalc-ecs-history-<env> (history root): the customer managed key of the table, usable through DynamoDB only.",
+)
+edge(
+    "d_br_alb",
+    "d_br",
+    "d_alb",
+    "call",
+    "HTTPS 443",
+    fromSide="r",
+    toSide="l",
+    fromAt=0.5,
+    toAt=0.5,
+    labelAt=0.3,
+)
+edge("d_alb_calc", "d_alb", "d_calc", "call", "", fromSide="r", toSide="l", fromAt=0.06)
+edge("d_alb_hist", "d_alb", "d_hist", "call", "", fromSide="r", toSide="l", fromAt=0.5)
+edge(
+    "d_calc_ep",
+    "d_calc",
+    "d_ep",
+    "call",
+    "PutItem",
+    fromSide="r",
+    toSide="l",
+    toAt=0.25,
+    via=[[930, 224], [930, 386]],
+    labelAt=0.3,
+)
+edge("d_hist_ep", "d_hist", "d_ep", "call", "Query", fromSide="r", toSide="l", labelAt=0.3)
+edge(
+    "d_ing_ep",
+    "d_ing",
+    "d_ep",
+    "call",
+    "PutItem",
+    fromSide="r",
+    toSide="l",
+    toAt=0.75,
+    via=[[942, 576], [942, 414]],
+    labelAt=0.3,
+)
+edge("d_ep_tb", "d_ep", "d_tb", "call", "", fromSide="r", toSide="l")
+edge("d_tb_key", "d_tb", "d_key", "event", "encrypted", fromSide="b", toSide="t", labelAt=0.5)
+scene(
+    "8. DynamoDB store",
+    "The second data store, selected with DATA_STORE=dynamodb in dev only: one DynamoDB table with its own key replaces the database and the cache. The API does not change. dev runs like this today, deployed with Terraform.",
+    [
+        step(
+            "The same request",
+            "The load balancer validates the token and forwards by path, exactly as with postgres.",
+            flow=["d_br_alb", "d_alb_calc"],
+        ),
+        step(
+            "A save is one transaction",
+            "The calculation is written as an id marker and a history row in one transaction, so a repeated calculation_id keeps one row. There is no cache: the answer has X-Cache: BYPASS.",
+            flow=["d_calc_ep", "d_ep_tb"],
+        ),
+        step(
+            "History is a query",
+            "The history service reads the rows newest first with a strongly consistent query.",
+            flow=["d_alb_hist", "d_hist_ep", "d_ep_tb"],
+        ),
+        step(
+            "CSV rows take the same path",
+            "The ingest task saves the valid rows of a file in the table; the rest of the ingestion is the same as in scene 2.",
+            flow=["d_ing_ep", "d_ep_tb"],
+        ),
+        step(
+            "Its own key, one action each",
+            "The table is encrypted with its own key. Each task role gets one table action and no secret.",
+            flow=["d_tb_key"],
+        ),
+        step(
+            "Kept when the rest goes",
+            "The table, key and alias are in the history root: no workflow deletes it, and the resources stay even if the stack is deleted by hand. Switching from postgres leaves the postgres root until a Destroy DEV with scope unused-store.",
+            pulse=["d_tb", "d_key"],
+        ),
+    ],
+)
+
+# =====================================================================================================
+# 9. Night stop (dev only)
+# =====================================================================================================
+begin("night")
+node(
+    "n_sch",
+    R(56),
+    "ops",
+    "eventbridge-scheduler",
+    "10 schedules",
+    "21:50 and 08:15",
+    "evs-useast2-oecalc-ecs-<service>-{stop,start}-dev (night stop nested stack, dev only), America/Panama, 2 retries then the dead-letter queue. They call ecs:UpdateService directly (no function).",
+)
+node(
+    "n_role",
+    R(196),
+    "auth",
+    "iam-role",
+    "Schedule role",
+    "UpdateService",
+    "iamr-useast2-oecalc-ecs-service-schedules-dev: ecs:UpdateService on the five services, send to the dead-letter queue and use its key. No iam:PassRole.",
+)
+node(
+    "n_dlq",
+    R(372),
+    "ops",
+    "sqs-queue",
+    "Dead letters",
+    "SQS queue",
+    "The dead-letter queue of the environment: receives a schedule that could not be delivered after its retries; its alarm notifies.",
+)
+node(
+    "n_svc",
+    NS(2),
+    "compute",
+    "ecs",
+    "5 services",
+    "1 task each",
+    "The five ECS services. Their desired count is 0 at night and ServiceDesiredCount (1) by day.",
+)
+node(
+    "n_gh",
+    OUT(372),
+    "ops",
+    "git-repository-light",
+    "GitHub",
+    "Deploy DEV",
+    "The deployment workflow of dev. GitHub has no official AWS icon: generic repository icon.",
+)
+node(
+    "n_mute",
+    B(1, 0),
+    "ops",
+    "cw-alarm",
+    "Mute rule",
+    "21:45 to 08:45",
+    "amr-useast2-oecalc-ecs-night-dev: mutes the actions of the five healthy-host alarms and the load balancer 5XX alarm for 11 hours from 21:45.",
+)
+node(
+    "n_al",
+    B(3, 0),
+    "ops",
+    "cw-alarm",
+    "6 alarms",
+    "hosts and 5XX",
+    "Healthy hosts of the five target groups and load balancer 5XX.",
+)
+node("n_sns", B(5, 0), "ops", "sns-topic", "Alerts topic", "SNS, email", T_SNS)
+edge("n_sch_role", "n_sch", "n_role", "event", "assumes", fromSide="b", toSide="t", labelAt=0.5)
+edge(
+    "n_sch_svc",
+    "n_sch",
+    "n_svc",
+    "control",
+    "desired count",
+    fromSide="l",
+    toSide="r",
+    via=[[1000, 84], [1000, 400]],
+    labelAt=0.3,
+)
+edge(
+    "n_sch_dlq",
+    "n_sch",
+    "n_dlq",
+    "event",
+    "",
+    fromSide="r",
+    toSide="r",
+    via=[[1376, 84], [1376, 400]],
+)
+edge("n_gh_svc", "n_gh", "n_svc", "control", "wake-up", fromSide="r", toSide="l", labelAt=0.25)
+edge("n_mute_al", "n_mute", "n_al", "control", "", fromSide="r", toSide="l")
+edge("n_al_sns", "n_al", "n_sns", "alert", "", fromSide="r", toSide="l")
+scene(
+    "9. Night stop",
+    "dev only, in both data stores: the five services are stopped at night and started in the morning, Panama time, and the alarms that a stopped service would raise are muted.",
+    [
+        step(
+            "21:45: alarms muted",
+            "The mute rule starts: the five healthy-host alarms and the load balancer 5XX alarm run no action for 11 hours.",
+            flow=["n_mute_al"],
+        ),
+        step(
+            "21:50: services to 0",
+            "The stop schedules assume their role and set the desired count of each service to 0. The NAT gateway goes away at 22:00 (scene 6).",
+            flow=["n_sch_role", "n_sch_svc"],
+            nodes={"n_svc": {"badge": "0 TASKS", "bk": "idle"}},
+        ),
+        step(
+            "A schedule that fails",
+            "After 2 retries an undelivered schedule goes to the dead-letter queue, whose alarm is not muted.",
+            flow=["n_sch_dlq"],
+        ),
+        step(
+            "08:15: services back",
+            "The start schedules set each service back to ServiceDesiredCount, after the NAT gateway is on again (08:00).",
+            flow=["n_sch_svc"],
+            nodes={"n_svc": {"badge": "1 TASK", "bk": "ok"}},
+        ),
+        step(
+            "08:45: mute ends",
+            "CloudWatch then runs the action of an alarm whose state differs from the one at the start of the mute, so a service still down notifies.",
+            flow=["n_al_sns"],
+        ),
+        step(
+            "A deployment at night",
+            "After the app root, in dev the deploy script raises any service below its count and waits until stable, even with an empty change set. dev then stays awake until the next 21:50.",
+            flow=["n_gh_svc"],
         ),
     ],
 )

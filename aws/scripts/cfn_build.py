@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline build of the root templates: `sam build` of the foundation and the app root of one environment.
+"""Offline build of the root templates: `sam build` of each root of one environment, in deploy order.
 
 The build runs before any AWS credential exists. For each root it checks the registry against the files
 (root template, every nested template, the code folder of every SAM function) and then runs `sam build`
@@ -7,7 +7,7 @@ into `$RUNNER_TEMP/oecalc-ecs-<env>/<root>/build`. `cfn_package` uploads that ou
 
 Usage (repository root):
 
-    python aws/scripts/cfn_build.py --env dev [--root foundation|app]
+    python aws/scripts/cfn_build.py --env dev [--root <name>]
 
 Exit codes: 0 done; 1 refused or failed (the message names the cause, never a value).
 """
@@ -24,7 +24,6 @@ from typing import Any
 
 from iac_common import (
     AWS_ROOT,
-    ROOTS,
     Emit,
     Runner,
     ScriptError,
@@ -33,7 +32,8 @@ from iac_common import (
     print_line,
     read_registry,
     redact,
-    require_environment,
+    root_names,
+    root_stack_name,
     sam_config_env,
     work_dir,
 )
@@ -76,7 +76,7 @@ def build_root(
 ) -> Path:
     """Check the sources and run `sam build` for one root; returns the build folder."""
     registry = read_registry(aws_root)
-    environment_entry(registry, env)
+    root_stack_name(environment_entry(registry, env), root)
     check_sources(registry, root, aws_root)
     cloudformation = aws_root / "cloudformation"
     target = build_dir(environ, env, root)
@@ -108,14 +108,15 @@ def build_root(
 def build(
     env: str,
     *,
-    roots: Sequence[str] = ROOTS,
+    roots: Sequence[str] | None = None,
     environ: Mapping[str, str],
     runner: Runner,
     emit: Emit,
     aws_root: Path = AWS_ROOT,
 ) -> list[Path]:
-    """Build the given roots of one environment, foundation first."""
-    require_environment(env)
+    """Build the given roots of one environment; by default all of them, in deploy order."""
+    if roots is None:
+        roots = root_names(environment_entry(read_registry(aws_root), env))
     return [build_root(env, root, environ=environ, runner=runner, emit=emit, aws_root=aws_root) for root in roots]
 
 
@@ -128,12 +129,12 @@ def main(
 ) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--env", required=True, help="dev or prod")
-    parser.add_argument("--root", choices=ROOTS, help="build one root only (default: both)")
+    parser.add_argument("--root", help="build one root only (default: every root of the environment)")
     args = parser.parse_args(argv)
     try:
         build(
             args.env,
-            roots=(args.root,) if args.root else ROOTS,
+            roots=(args.root,) if args.root else None,
             environ=os.environ if environ is None else environ,
             runner=runner,
             emit=print_line,

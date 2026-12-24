@@ -884,6 +884,32 @@ def check_ci_callers(files: list[Path]) -> Problems:
     )
 
 
+def test_the_cloudformation_destroy_renews_the_session_and_never_checks_table_ownership() -> None:
+    steps = jobs_of(load(WORKFLOWS / "destroy-dev.yml"))["destroy"]["steps"]
+    names = [str(step.get("name", "")) for step in steps]
+    order = ["Plan or destroy", "CloudFormation: renew the credentials", "CloudFormation: destroy the foundation"]
+    positions = [next(i for i, name in enumerate(names) if name.startswith(part)) for part in order]
+    assert positions == sorted(positions)
+    front = step_named(load(WORKFLOWS / "destroy-dev.yml"), "destroy", "Front checks")["with"]
+    assert set(front) == {"environment", "role-arn", "account-id", "aws-region", "role-session-name"}
+
+
+def test_the_cloudformation_deploy_renews_the_session_between_its_halves_and_proves_dev() -> None:
+    data = load(WORKFLOWS / "deploy.yml")
+    names = [str(step.get("name", "")) for step in jobs_of(data)["deploy"]["steps"]]
+    order = ["Deploy", "CloudFormation: renew the credentials", "CloudFormation: app", "Proof", "Smoke test"]
+    positions = [next(i for i, name in enumerate(names) if name.startswith(part)) for part in order]
+    assert positions == sorted(positions)
+    assert 'if [ "$MODE" = "deploy" ]; then FLAGS+=(--half first)' in step_named(data, "deploy", "Deploy")["run"]
+    for part in order[1:3]:
+        condition = step_named(data, "deploy", part)["if"]
+        assert condition == "${{ env.IAC_TOOL == 'cloudformation' && inputs.mode == 'deploy' }}"
+    app_run = step_named(data, "deploy", "CloudFormation: app")["run"]
+    assert '--half last --proof-outputs "$RUNNER_TEMP/tf/outputs"' in app_run
+    assert step_named(data, "deploy", "Proof")["if"] == "${{ inputs.mode == 'deploy' && inputs.environment == 'dev' }}"
+    assert step_named(data, "deploy", "Front checks")["with"]["check-history-owner"] == "true"
+
+
 # --- real files (deploy and destroy) ---------------------------------------------------------------------------
 
 

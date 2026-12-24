@@ -33,11 +33,13 @@ CHECK = ROOT / ".github" / "actions" / "tf-units" / "check.jq"
         ("deploy", "terraform", "prod", "postgres", 1),
         ("deploy", "other", "dev", "postgres", 1),
         ("deploy", "terraform", "dev", "other", 1),
-        ("deploy", "cloudformation", "dev", "dynamodb", 1),
+        ("deploy", "cloudformation", "dev", "dynamodb", 0),
+        ("deploy", "cloudformation", "prod", "dynamodb", 1),
         ("destroy-dev", "cloudformation", "dev", "postgres", 0),
         ("destroy-dev", "terraform", "dev", "dynamodb", 0),
         ("destroy-dev", "other", "dev", "postgres", 1),
-        ("destroy-dev", "cloudformation", "dev", "dynamodb", 1),
+        ("destroy-dev", "cloudformation", "dev", "dynamodb", 0),
+        ("destroy-dev", "cloudformation", "dev", "other", 1),
     ],
 )
 def test_the_first_step_refuses_an_unsupported_selector(
@@ -256,6 +258,46 @@ def test_unused_store_refuses_while_a_task_definition_uses_postgres(tmp_path: Pa
     assert cfn_destroy.main(arguments, environ=environ, factory=world.factory, emit=lambda line: None) == code
 
 
+class StoreInUse(RunningStore, TaskDefinitions):
+    def __init__(self, store: str) -> None:
+        RunningStore.__init__(self, store)
+        TaskDefinitions.__init__(self)
+
+
+@pytest.mark.parametrize(
+    ("deployed", "running", "code"),
+    [("dynamodb", "dynamodb", 0), ("dynamodb", "postgres", 1), ("postgres", "dynamodb", 1)],
+)
+def test_unused_store_deletes_only_the_postgres_root_after_the_refusals(deployed: str, running: str, code: int) -> None:
+    world, ecs = DestroyWorld(), StoreInUse(running)
+    world.cfn.data_store = deployed
+    world.secrets.items = [{"Name": "sm-useast2-oecalc-ecs-app-dev", "DeletedDate": "2026-12-23"}]
+    world.factory.clients["ecs"] = world.factory.clients["events"] = ecs
+    result = cfn_destroy.main(
+        ["--env", "dev", "--mode", "destroy", "--unused-store"],
+        environ={"AWS_REGION": "us-east-2"},
+        factory=world.factory,
+        sleep=world.sleep,
+        emit=lambda line: None,
+        clock=lambda: datetime(2026, 12, 23, 17, tzinfo=UTC),
+    )
+    assert result == code
+    assert world.events == ([] if code else ["delete_stack:postgres", "force_delete_secret"])
+    assert ecs.gone == ([] if code else ["ecst-useast2-oecalc-ecs-migrate-dev"])
+
+
+@pytest.mark.parametrize(("passed", "code"), [("true", 0), ("false", 1)])
+def test_unused_store_needs_the_login_proof(passed: str, code: int) -> None:
+    data = yaml.safe_load((ROOT / ".github" / "workflows" / "destroy-dev.yml").read_text(encoding="utf-8"))
+    script = next(
+        step["run"] for step in data["jobs"]["destroy"]["steps"] if step.get("name") == "Validate the request"
+    )
+    environ = {**os.environ, "GITHUB_REF": "refs/heads/develop", "MODE": "destroy", "CONFIRM": "r", "REPO_NAME": "r"}
+    environ |= {"SCOPE": "unused-store", "DATA_STORE_VARIABLE": "dynamodb", "AUTH_CHECK_PASSED": passed}
+    result = subprocess.run(["bash", "-e", "-c", script], env=environ, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert result.returncode == code
+
+
 @pytest.mark.parametrize(("running", "code"), [("2", 0), ("1", 1)])
 def test_the_proof_fails_on_an_old_task_definition(tmp_path: Path, running: str, code: int) -> None:
     outputs: dict[str, dict[str, object]] = {
@@ -289,8 +331,17 @@ esac
         (tmp_path / name).chmod(0o755)
     data = yaml.safe_load((ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8"))
     steps = data["jobs"]["deploy"]["steps"]
-    script = next(step["run"] for step in steps if step.get("name") == "Terraform: proof of the deployment")
+    script = next(step["run"] for step in steps if step.get("name") == "Proof of the deployment")
     environ = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path)}
     environ |= {"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
     result = subprocess.run(["bash", "-e", "-c", script], env=environ, capture_output=True, text=True, check=False)  # noqa: S603, S607
     assert result.returncode == code, result.stdout
+
+
+def test_the_policy_rehearsal_is_skipped_without_the_postgres_store() -> None:
+    data = yaml.safe_load((ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8"))
+    steps = data["jobs"]["deploy"]["steps"]
+    script = next(step["run"] for step in steps if str(step.get("name", "")).startswith("Rehearse"))
+    environ = {**os.environ, "DATA_STORE": "dynamodb"}
+    result = subprocess.run(["bash", "-e", "-c", script], env=environ, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert (result.returncode, "Skipped" in result.stdout) == (0, True)

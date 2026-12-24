@@ -11,7 +11,7 @@ import cfn_params
 from fakes import FakeFactory, FakeSsm, Output
 from iac_common import ScriptError
 from mask import Masker
-from support import FAKE_ACCOUNT, fake_outputs
+from support import FAKE_ACCOUNT, add_store_roots, fake_outputs
 
 COGNITO_POOL = "us-east-2_FakePool1"
 COGNITO_CLIENT = "fakeclientid0123456789abcd"
@@ -50,7 +50,7 @@ def assemble(
         masker=Masker(out or Output()),
         image_tag=image_tag,
         migration_tag=MIGRATION,
-        outputs=fake_outputs() if outputs is None and root == "app" else outputs,
+        outputs=fake_outputs() if outputs is None and root != "foundation" else outputs,
         aws_root=aws_tree,
     )
 
@@ -74,7 +74,7 @@ def test_each_root_receives_only_declared_keys_and_every_required_one(aws_tree: 
 def test_the_foundation_gets_its_runtime_values_and_none_of_the_app_ones(aws_tree: Path) -> None:
     result = assemble(aws_tree, "foundation")
     assert result.parameters["AlertEmail"] == EMAIL
-    assert result.parameters["MigrationImageTag"] == MIGRATION
+    assert assemble(aws_tree, "postgres").parameters["MigrationImageTag"] == MIGRATION
     for name in ("ImageTag", "CognitoUserPoolId", "WebOrigin", "WebAclArn"):
         assert name not in result.parameters
     assert result.parameters["EnvironmentType"] == "dev"
@@ -138,7 +138,7 @@ def test_a_bad_migration_tag_is_refused(aws_tree: Path) -> None:
     with pytest.raises(ScriptError, match="migration image tag"):
         cfn_params.assemble(
             "dev",
-            "foundation",
+            "postgres",
             environ=env_vars(),
             factory=FakeFactory(),
             masker=Masker(Output()),
@@ -201,6 +201,44 @@ def test_a_declared_parameter_without_a_value_is_refused(aws_tree: Path) -> None
     path.write_text(json.dumps(data))
     with pytest.raises(ScriptError, match="VpcCidr"):
         assemble(aws_tree, "foundation")
+
+
+def test_a_store_root_takes_declared_outputs_and_only_where_the_environment_has_it(aws_tree: Path) -> None:
+    add_store_roots(aws_tree)
+    result = assemble(aws_tree, "postgres", outputs=fake_outputs())
+    assert result.parameters == {"VpcId": fake_outputs()["VpcId"]}
+    with pytest.raises(ScriptError, match="unknown root 'history'"):
+        assemble(aws_tree, "history", env="prod")
+
+
+def app_with_store_parameters(aws_tree: Path) -> None:
+    """Point the app root at a template that declares only the parameters that depend on the data store."""
+    templates = aws_tree / "cloudformation" / "templates"
+    names = ("DataStore", "DbPort", "AppSecretArn", "RedisPort", "HistoryTableName", "HistoryTableArn")
+    body = "".join(f"  {name}:\n    Type: String\n    Default: ''\n" for name in names)
+    (templates / "root-store-app.yaml").write_text("Parameters:\n" + body, encoding="utf-8")
+    registry = json.loads((templates / "stacks.json").read_text(encoding="utf-8"))
+    registry["roots"]["app"]["template"] = "templates/root-store-app.yaml"
+    (templates / "stacks.json").write_text(json.dumps(registry), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("store", "filled"),
+    [("", {"DbPort", "AppSecretArn", "RedisPort"}), ("dynamodb", {"HistoryTableArn"})],
+)
+def test_the_app_receives_the_values_of_its_store_only(aws_tree: Path, store: str, filled: set[str]) -> None:
+    app_with_store_parameters(aws_tree)
+    names = ["DbPort", "AppSecretArn", "RedisPort", "HistoryTableName", "HistoryTableArn"]
+    result = assemble(aws_tree, "app", environ=env_vars(DATA_STORE=store), outputs=fake_outputs(names))
+    values = dict(result.parameters)
+    assert values.pop("DataStore") == (store or "postgres")
+    assert {name for name, value in values.items() if value} == filled | {"HistoryTableName"}
+
+
+@pytest.mark.parametrize(("env", "store"), [("prod", "dynamodb"), ("dev", "mysql")])
+def test_a_data_store_the_environment_does_not_accept_is_refused(env: str, store: str) -> None:
+    with pytest.raises(ScriptError, match="DATA_STORE"):
+        cfn_params.data_store({"DATA_STORE": store}, env)
 
 
 def set_prod_web_acl_name(aws_tree: Path, name: str) -> None:

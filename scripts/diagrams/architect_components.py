@@ -69,17 +69,20 @@ X_ALB = 840  # public subnet column
 X_SVC = 1290  # ECS cluster column
 X_DATA = 1720  # data column of the private subnets
 XA, XB, XC = 2100, 2380, 2620  # regional columns outside the VPC
-R1, R2, R3, R4 = 650, 900, 1160, 1380  # rows inside the VPC
-RB = 1620  # row under the VPC (regional services)
-RD = 1810  # deploy row
+R1, R2, R3, R4, R5 = 650, 900, 1160, 1380, 1600  # rows inside the VPC
+RB = 1840  # row under the VPC (regional services)
+RD = 2030  # deploy row
 STRIP = 230  # icons of the external owners above the account
 Y_DNS, Y_JWKS, Y_SSM = 120, 330, 340  # corridors above the account
 X_RUN = 1180  # corridor of the run-task arrow inside the cluster
-Y_RUN = 1745  # corridor between the regional row and the deploy row
+Y_RUN = 1965  # corridor between the regional row and the deploy row
 
 
 def build(detailed: bool) -> Diagram:
     inv = inventory()
+    n_roots = len(inv["roots"])
+    n_nested = sum(len(r["nested"]) for r in inv["roots"].values())
+    root_kinds = ",".join(inv["roots"])
 
     def lbl(general: str, detail: str) -> str:
         return detail if detailed else general
@@ -95,8 +98,8 @@ def build(detailed: bool) -> Diagram:
         86,
         W - 108,
         24,
-        "Two CloudFormation root stacks per environment (foundation, then app) with 13 nested stacks; "
-        "dev and prod differ only by parameters. Grey dashed boxes belong to other repositories.",
+        f"CloudFormation definition: {n_roots} root stacks in dev, {n_roots - 1} in prod ({', '.join(inv['roots'])}; history "
+        f"in dev only), {n_nested} nested stacks. Never deployed: dev runs the same resources with Terraform and DynamoDB.",
         fs=14,
     )
 
@@ -170,9 +173,9 @@ def build(detailed: bool) -> Diagram:
 
     # ---- account, region, VPC ------------------------------------------------------------------------
     d.container(
-        "account", 300, 360, 2480, 1620, "AWS account of the environment (dev or prod)", "account"
+        "account", 300, 360, 2480, 1840, "AWS account of the environment (dev or prod)", "account"
     )
-    d.container("baseline", 330, 1690, 240, 250, "account baseline", "external")
+    d.container("baseline", 330, 1910, 240, 250, "account baseline", "external")
     d.icon(
         "role",
         450,
@@ -181,28 +184,32 @@ def build(detailed: bool) -> Diagram:
         "sec",
         lbl("Deploy role<br>OIDC, boundary", "ROLE_ARN secret<br>OIDC, 1 hour"),
     )
-    d.container("region", 600, 400, 2150, 1560, "Region us-east-2", "region")
+    d.container("region", 600, 400, 2150, 1780, "Region us-east-2", "region")
     d.container(
         "vpc",
         640,
         450,
         1320,
-        1040,
+        1260,
         lbl("VPC, 2 Availability Zones", "vpc-useast2-oecalc-ecs-&lt;env&gt;, 2 AZs"),
         "vpc",
     )
-    d.container("pub", 670, 500, 340, 960, "Public subnets (a, b)", "subnet")
-    d.container("priv", 1040, 500, 890, 960, "Private subnets (a, b)", "subnet")
+    d.container("pub", 670, 500, 340, 1180, "Public subnets (a, b)", "subnet")
+    d.container("priv", 1040, 500, 890, 1180, "Private subnets (a, b)", "subnet")
     d.container(
         "cluster",
         1070,
         540,
         440,
-        900,
+        1120,
         lbl("ECS cluster (Fargate, arm64)", "ecsc-useast2-oecalc-ecs-&lt;env&gt;"),
         "subnet",
         stroke=d.cat["compute"],
     )
+
+    # root stacks drawn as groups: the optional one and the kept one
+    d.container("root_pg", 1650, 588, 272, 670, "root postgres (optional)", "stack")
+    d.container("root_hist", 1990, 1300, 510, 200, "root history (dev): kept", "stack")
 
     # public subnets
     d.icon(
@@ -258,9 +265,7 @@ def build(detailed: bool) -> Diagram:
         R2,
         ico("ecs-task"),
         "compute",
-        lbl(
-            "Migrate task<br>one-off per release", "ecst-useast2-oecalc-ecs-<br>migrate-&lt;env&gt;"
-        ),
+        lbl("Migrate task<br>postgres only", "ecst-useast2-oecalc-ecs-<br>migrate-&lt;env&gt;"),
     )
     d.icon(
         "ingest",
@@ -279,7 +284,7 @@ def build(detailed: bool) -> Diagram:
         R1,
         ico("elasticache-for-redis"),
         "db",
-        lbl("Redis OSS 7.1<br>one node, TLS", "ecc-useast2-oecalc-<br>ecs-&lt;env&gt;"),
+        lbl("Redis OSS 7.1<br>postgres only", "ecc-useast2-oecalc-<br>ecs-&lt;env&gt;"),
         lab="right",
     )
     d.icon(
@@ -288,7 +293,7 @@ def build(detailed: bool) -> Diagram:
         R2,
         ico("rds"),
         "db",
-        lbl("PostgreSQL 17 (RDS)<br>Single-AZ, TLS", "rds-useast2-oecalc-<br>ecs-&lt;env&gt;"),
+        lbl("PostgreSQL 17 (RDS)<br>postgres only", "rds-useast2-oecalc-<br>ecs-&lt;env&gt;"),
         lab="right",
     )
     d.icon(
@@ -298,14 +303,14 @@ def build(detailed: bool) -> Diagram:
         ico("lambda-function"),
         "compute",
         lbl(
-            "Rotation function<br>alternating users",
+            "Rotation function<br>postgres only",
             "fnc-useast2-oecalc-ecs-<br>db-rotation-&lt;env&gt;",
         ),
     )
     d.icon(
         "s3ep",
         X_DATA,
-        R4,
+        R5,
         ico("vpc-endpoints"),
         "net",
         lbl(
@@ -313,6 +318,68 @@ def build(detailed: bool) -> Diagram:
             "vpce-useast2-oecalc-<br>ecs-s3-&lt;env&gt;",
         ),
         lab="right",
+    )
+
+    d.icon(
+        "ddbep",
+        X_DATA,
+        R4,
+        ico("vpc-endpoints"),
+        "net",
+        lbl(
+            "DynamoDB gateway<br>endpoint",
+            "vpce-useast2-oecalc-<br>ecs-dynamodb-&lt;env&gt;",
+        ),
+    )
+    d.icon(
+        "table",
+        XA,
+        R4,
+        ico("dynamodb-table"),
+        "db",
+        lbl("History table<br>(DynamoDB)", "tb-useast2-oecalc-<br>ecs-history-dev"),
+    )
+    d.icon(
+        "histkey",
+        XB,
+        R4,
+        ico("kms"),
+        "sec",
+        lbl(
+            "History key (KMS)<br>for this table only",
+            "alias/kms-useast2-oecalc-<br>ecs-history-dev",
+        ),
+    )
+
+    # night stop (dev only)
+    d.icon(
+        "nightsched",
+        XB,
+        690,
+        ico("eventbridge-scheduler"),
+        "integ",
+        lbl(
+            "10 schedules (dev)<br>21:50 off, 08:15 on",
+            "evs-...-&lt;service&gt;-<br>{stop,start}-dev",
+        ),
+        lab="above",
+    )
+    d.icon(
+        "nightrole",
+        XC,
+        690,
+        ico("iam-role"),
+        "sec",
+        lbl("Schedule role<br>ecs:UpdateService", "iamr-...-ecs-service-<br>schedules-dev"),
+    )
+    d.icon(
+        "mute",
+        XC,
+        850,
+        ico("cw-alarm"),
+        "mgmt",
+        lbl("Night mute rule (dev)<br>21:45 to 08:45", "amr-...-ecs-<br>night-dev"),
+        lab="left",
     )
 
     # regional services outside the VPC
@@ -331,11 +398,11 @@ def build(detailed: bool) -> Diagram:
     d.icon(
         "alarms",
         XC,
-        860,
+        1010,
         ico("cw-alarm"),
         "mgmt",
         lbl(
-            f"{n_alarms} CloudWatch alarms<br>services, ALB, DB, ...",
+            f"{n_alarms} CloudWatch alarms<br>incl. 2 table throttles",
             f"{n_alarms} alarms<br>alrm-useast2-oecalc-ecs-*",
         ),
         lab="left",
@@ -347,7 +414,7 @@ def build(detailed: bool) -> Diagram:
         ico("secrets-manager"),
         "sec",
         lbl(
-            "Secrets Manager<br>app and master secret",
+            "2 secrets (app, master)<br>postgres only",
             "sm-useast2-oecalc-ecs-<br>app-&lt;env&gt; + RDS master",
         ),
     )
@@ -376,7 +443,7 @@ def build(detailed: bool) -> Diagram:
     )
     d.icon(
         "dlq",
-        XB,
+        XC,
         R4,
         ico("sqs-queue"),
         "integ",
@@ -430,8 +497,8 @@ def build(detailed: bool) -> Diagram:
         ico("cloudformation"),
         "mgmt",
         lbl(
-            "2 root stacks<br>13 nested stacks",
-            "stk-useast2-oecalc-ecs-<br>{foundation,app}-&lt;env&gt;",
+            f"{n_roots} root stacks<br>{n_nested} nested stacks",
+            f"stk-useast2-oecalc-ecs-<br>{{{root_kinds}}}<br>-&lt;env&gt;",
         ),
         lab="right",
     )
@@ -450,7 +517,7 @@ def build(detailed: bool) -> Diagram:
     )
 
     # cross-cutting band (not wired)
-    d.container("band", 1560, 1700, 1160, 230, "Cross-cutting (not wired)", "band")
+    d.container("band", 1560, 1920, 1160, 230, "Cross-cutting (not wired)", "band")
     d.icon(
         "kms",
         1660,
@@ -511,13 +578,23 @@ def build(detailed: bool) -> Diagram:
     d.edge("alb", "svcs", (1, 0.5), (0, 0.5), num="auto", lp=-0.4)
     d.edge("svcs", "redis", (1, 0.5), (0, 0.5), num="auto", lp=-0.3)
     d.edge("svcs", "db", (1, 0.8), (0, 0.2), [(1560, 673.4), (1560, 876.6)], num="auto", lp=0.2)
+    d.edge(
+        "svcs",
+        "ddbep",
+        (1, 0.2),
+        (0, 0.3),
+        [(1535, 626.6), (1535, 1364.4)],
+        num="auto",
+        lp=0.55,
+    )
+    d.edge("ddbep", "table", (1, 0.5), (0, 0.5), num="auto", lp=-0.2)
     d.edge("svcs", "nat", (0, 0.8), (1, 0.5), [(1110, 673.4), (1110, R2)], num="auto", lp=0.5)
     # ingestion
     d.edge("uploader", "bucket", (0, 0.5), (1, 0.5), num="auto", lp=-0.5)
     d.edge("bucket", "ingrule", (0, 0.5), (1, 0.5), num="auto", kind="event", lp=0.5)
-    d.edge("ingrule", "ingest", (0.35, 0), (0.35, 1), num="auto", kind="event", lp=0.3)
-    d.edge("ingest", "s3ep", (0.65, 1), (0, 0.5), [(1301.7, R4)], num="auto", lp=0.3)
-    d.edge("s3ep", "bucket", (0.5, 1), (0.5, 0), [(X_DATA, 1540), (XA, 1540)], num="auto", lp=0.0)
+    d.edge("ingrule", "ingest", (0.2, 0), (0.2, 1), num="auto", kind="event", lp=0.3)
+    d.edge("ingest", "s3ep", (0.5, 1), (0, 0.5), [(X_SVC, R5)], num="auto", lp=0.6)
+    d.edge("s3ep", "bucket", (0.5, 1), (0.5, 0), [(X_DATA, 1760), (XA, 1760)], num="auto", lp=0.0)
     d.edge(
         "ingest",
         "db",
@@ -527,11 +604,25 @@ def build(detailed: bool) -> Diagram:
         num="auto",
         lp=-0.6,
     )
+    d.edge("ingest", "ddbep", (0.8, 1), (0, 0.7), [(1313.4, 1395.6)], num="auto", lp=0.3)
     # operations
     d.edge("sched", "natfn", (0, 0.5), (1, 0.5), num="auto", kind="event", lp=0.0)
     d.edge("natfn", "nat", (0.5, 0), (0.5, 1), num="auto", kind="control", lp=-0.5)
     d.edge("secrets", "rotation", (0, 0.5), (1, 0.5), num="auto", kind="event", lp=0.5)
     d.edge("rotation", "db", (0.5, 0), (0.5, 1), num="auto", lp=0.0)
+    # night stop
+    d.edge(
+        "nightsched",
+        "svcs",
+        (0, 0.5),
+        (0.8, 0),
+        [(2250, 690), (2250, 528), (1313.4, 528)],
+        num="auto",
+        kind="control",
+        lp=-0.2,
+    )
+    d.edge("nightsched", "nightrole", (1, 0.5), (0, 0.5), num="auto", kind="trust")
+    d.edge("mute", "alarms", (0.5, 1), (0.5, 0), num="auto", kind="control")
     # deployment
     d.edge("github", "role", (1, 0.5), (0, 0.5), num="auto", kind="trust", lp=0.0)
     d.edge("role", "cfn", (1, 0.5), (0, 0.5), num="auto", kind="control", lp=0.3)
@@ -540,7 +631,7 @@ def build(detailed: bool) -> Diagram:
         "ecr",
         (1, 0.85),
         (0.5, 1),
-        [(520, 1837.3), (520, 1900), (X_SVC, 1900)],
+        [(520, 2057.3), (520, 2120), (X_SVC, 2120)],
         num="auto",
         kind="control",
         lp=0.4,
@@ -569,116 +660,99 @@ def build(detailed: bool) -> Diagram:
     # alerts
     d.edge("alarms", "sns", (0.5, 1), (0.5, 0), num="auto", kind="alert", lp=0.0)
     d.edge("rules", "sns", (1, 0.5), (0, 0.5), num="auto", kind="alert", lp=0.0)
-    d.edge("rules", "dlq", (0.5, 1), (0.5, 0), num="auto", kind="event", lp=0.0)
+    d.edge(
+        "rules",
+        "dlq",
+        (0.5, 1),
+        (0.5, 0),
+        [(XB, 1290), (XC, 1290)],
+        num="auto",
+        kind="event",
+        lp=0.0,
+    )
     d.edge("sns", "mailbox", (1, 0.5), (0, 0.5), num="auto", kind="alert", lp=-0.3)
 
-    legend = [
-        (None, "Request path"),
-        (
-            1,
-            "The browser resolves api.&lt;web host&gt;; the weighted alias of shared-resources points to this load balancer.",
-        ),
-        (
-            2,
-            "HTTPS 443 with the Cognito ID token (TLS 1.3 policy, shared-resources certificate); HTTP 80 only redirects.",
-        ),
-        (
-            3,
-            "jwt-validation against the pool keys (JWKS): issuer, aud = app client, token_use = id; 401 otherwise (dashed: trust).",
-        ),
-        (
-            4,
-            "Path rules forward to the service over HTTPS 8443; the preflight passes without a token; anything else is a JSON 404.",
-        ),
-        (
-            5,
-            "Read-through cache, 200 ms timeout, fail-open (a cache failure never fails a request).",
-        ),
-        (6, "Every calculation is saved over TLS before the answer; history reads the saved rows."),
-        (
-            7,
-            "Egress 443 through the NAT gateway: Secrets Manager, ECR, SNS and CloudWatch Logs (no interface endpoints).",
-        ),
-        (None, "CSV ingestion"),
-        (8, "A CSV file is written under incoming/ of the ingestion bucket."),
-        (
-            9,
-            "S3 Object Created goes to EventBridge; the ingest rule matches incoming/*.csv (dashed: event).",
-        ),
-        (
-            10,
-            "The rule runs one Fargate ingest task (3 retries in 1 hour, then the dead-letter queue).",
-        ),
-        (11, "The task reads the file through the S3 gateway endpoint (no NAT traffic) ..."),
-        (12, "... and moves it to processed/ or rejected/ with a report under reports/."),
-        (13, "Valid rows are saved; a repeated row creates no duplicate."),
-        (None, "Operations"),
-        (
-            14,
-            "dev: two schedules invoke the NAT scheduler at 08:00 and 22:00 Panama time (disabled in prod).",
-        ),
-        (
-            15,
-            "The function creates or deletes the NAT gateway and the private default route (orange: control plane).",
-        ),
-        (
-            16,
-            "Secrets Manager invokes the rotation function every 3 days (application secret; RDS rotates the master secret).",
-        ),
-        (
-            17,
-            "The function sets the password of the inactive database user, tests it, then makes it current.",
-        ),
-        (
-            18,
-            "Deployment (deploy.yml, aws/scripts/cfn_deploy.py): the deploy job assumes the baseline deploy role with OIDC for one hour (dashed: trust).",
-        ),
-        (
-            19,
-            "Foundation root change set, guard, execute; then, after the migration, the app root.",
-        ),
-        (
-            20,
-            "Seven arm64 images are pushed (commit SHA tags; the migration image by content hash).",
-        ),
-        (21, "Between the two roots the script turns the NAT on and runs the migrate task ..."),
-        (
-            22,
-            "... which migrates the schema with the master secret and sets the application password.",
-        ),
-        (
-            23,
-            "The edge stack publishes the load balancer DNS name and zone id; the shared alias reads them (grey: other repository).",
-        ),
-        (None, "Alerts"),
-        (24, "Every alarm notifies the alerts topic (red: alert path)."),
-        (25, "Task failed and rotation failed rules notify the same topic."),
-        (
-            26,
-            "Events a rule or schedule could not deliver go to the dead-letter queue; its alarm notifies too.",
-        ),
-        (
-            27,
-            "The topic e-mails the support mailbox (address only in a GitHub secret and a NoEcho parameter).",
-        ),
+    steps = [
+        "Request path",
+        "The browser resolves api.&lt;web host&gt;; the weighted alias of shared-resources points to this load balancer.",
+        "HTTPS 443 with the Cognito ID token (TLS 1.3 policy, shared-resources certificate); HTTP 80 only redirects.",
+        "jwt-validation against the pool keys (JWKS): issuer, aud = app client, token_use = id; 401 otherwise (dashed: trust).",
+        "Path rules forward to the service over HTTPS 8443; the preflight passes without a token; anything else is a JSON 404.",
+        "DATA_STORE=postgres: read-through cache, 200 ms timeout, fail-open (a cache failure never fails a request).",
+        "DATA_STORE=postgres: every calculation is saved over TLS before the answer; history reads the saved rows.",
+        "DATA_STORE=dynamodb (dev only): calculations are saved and history is queried through the DynamoDB gateway "
+        "endpoint, not the NAT; no cache, secret or database.",
+        "The table is encrypted with its own key; both and the alias stay when everything else is destroyed.",
+        "Egress 443 through the NAT gateway: ECR, SNS, CloudWatch Logs and, with postgres, Secrets Manager "
+        "(no interface endpoints).",
+        "CSV ingestion",
+        "A CSV file is written under incoming/ of the ingestion bucket.",
+        "S3 Object Created goes to EventBridge; the ingest rule matches incoming/*.csv (dashed: event).",
+        "The rule runs one Fargate ingest task (3 retries in 1 hour, then the dead-letter queue).",
+        "The task reads the file through the S3 gateway endpoint (no NAT traffic) ...",
+        "... and moves it to processed/ or rejected/ with a report under reports/.",
+        "DATA_STORE=postgres: valid rows are saved in PostgreSQL; a repeated row creates no duplicate.",
+        "DATA_STORE=dynamodb: the same, saved in the history table through the gateway endpoint.",
+        "Operations",
+        "dev: two schedules invoke the NAT scheduler at 08:00 and 22:00 Panama time (disabled in prod).",
+        "The function creates or deletes the NAT gateway and the private default route (orange: control plane).",
+        "postgres: Secrets Manager invokes the rotation function every 3 days (application secret; RDS rotates the master secret).",
+        "The function sets the password of the inactive database user, tests it, then makes it current.",
+        "Night stop (dev only)",
+        "10 schedules set the desired count of the 5 services to 0 at 21:50 and back to 1 at 08:15 Panama time "
+        "(orange: control plane).",
+        "The schedules use their own role: ecs:UpdateService on the 5 services and the dead-letter queue.",
+        "The mute rule silences the 5 healthy-host alarms and the load balancer 5XX alarm from 21:45 to 08:45.",
+        "Deployment",
+        "deploy.yml with aws/scripts/cfn_deploy.py: the deploy job assumes the baseline deploy role with OIDC for one "
+        "hour (dashed: trust).",
+        "Change sets, guard, execute: history (dev), foundation, postgres (postgres only) and, after the migration, app.",
+        "Seven arm64 images are pushed (commit SHA tags; the migration image by content hash).",
+        "postgres: before the app root the script turns the NAT on and runs the migrate task ...",
+        "... which migrates the schema with the master secret and sets the application password.",
+        "The edge stack publishes the load balancer DNS name and zone id; the shared alias reads them "
+        "(grey: other repository).",
+        "Alerts",
+        "Every alarm notifies the alerts topic (red: alert path).",
+        "Task failed and rotation failed (postgres) rules notify the same topic.",
+        "Events a rule or schedule could not deliver go to the dead-letter queue; its alarm notifies too.",
+        "The topic e-mails the support mailbox (address only in a GitHub secret and a NoEcho parameter).",
     ]
+    headings = {
+        "Request path",
+        "CSV ingestion",
+        "Operations",
+        "Night stop (dev only)",
+        "Deployment",
+        "Alerts",
+    }
+    legend, n = [], 0
+    for text in steps:
+        n += text not in headings
+        legend.append((None if text in headings else n, text))
     notes = [
-        "Not wired (cross-cutting band): one KMS key per environment encrypts RDS, both secrets, the bucket, ECR, SNS and "
-        "SQS; every task and function logs to CloudWatch Logs; every role has the baseline permissions boundary; "
-        "security groups only by reference (no SSH, no public IP on tasks). ElastiCache uses the service key.",
-        "Not drawn: the services also read the application secret and publish errors to the topic (through the NAT); "
-        "execution roles pull from ECR; the VPC default security group is emptied by the deploy script; flow logs, "
-        "Container Insights and RDS log exports exist in prod only; the web ACL association exists only when a web ACL "
-        "ARN is given (none today); ALB access logs are off until the add-ons offer a log bucket.",
-        "Single points of failure accepted by the owner: one task per service, a Single-AZ database, one cache node, "
-        "one NAT gateway. The layers view is architect_layers.drawio; scenarios and every stack resource are in "
-        "architecture-scenarios.html.",
+        "Data store: DATA_STORE selects postgres (default; root postgres with database, cache, secrets and rotation) "
+        "or dynamodb (dev only; history table). The root history exists in dev in both modes. Switching to dynamodb "
+        "keeps root postgres until the unused-store destroy. Prod declares the DynamoDB endpoint and does not use it.",
+        "Status: these CloudFormation stacks were never deployed. dev runs on Terraform with DATA_STORE=dynamodb; "
+        "prod was never deployed. Orange boxes are root stacks drawn as groups.",
+        "Not wired (cross-cutting band): one KMS key per environment encrypts RDS, both secrets, the bucket, ECR, SNS "
+        "and SQS (the history table has its own); every task and function logs to CloudWatch Logs; every role has the "
+        "baseline permissions boundary; security groups only by reference (no SSH, no public IP on tasks). "
+        "ElastiCache uses the service key.",
+        "Not drawn: with postgres the services also read the application secret; they publish errors to the topic "
+        "(through the NAT); execution roles pull from ECR; the VPC default security group is emptied by the deploy "
+        "script; flow logs, Container Insights and RDS log exports exist in prod only; the web ACL association exists "
+        "only when a web ACL ARN is given (none today); load balancer access logs go to the log bucket of the account add-ons.",
+        "Single points of failure accepted by the owner: one task per service and one NAT gateway; with postgres, a "
+        "Single-AZ database and one cache node. The layers view is architect_layers.drawio; scenarios and the nested "
+        "stack resources are in architecture-scenarios.html.",
         "Solid arrow: synchronous call. Dashed arrow: event or trust. Red dashed arrow: alert path. Orange dashed "
         "arrow: deployment or control plane. Grey dashed box or arrow: other repository or not managed here. "
         "GitHub, the browser, the uploader and the mailbox use generic icons.",
     ]
     bottom = d.legend(
-        40, 2010, W - 80, legend, notes=notes, title="Flow legend and notes", semantics=False
+        40, 2230, W - 80, legend, notes=notes, title="Flow legend and notes", semantics=False
     )
     if detailed:
         bottom = stacks_panel(d, inv, bottom + 40)
