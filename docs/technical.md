@@ -131,7 +131,7 @@ Workflows in `.github/workflows/`:
 | `aws-ci.yml` | called by `ci.yml` | `python-backend` (ruff, mypy strict, import linter, pytest with coverage of at least 85 % against PostgreSQL 17), `python-lambdas`, `iac` (Terraform format, tags, state, block source pins, validate, tflint), `cloudformation` (cfn-lint, SAM validate, Checkov informational, parameter tags), `identifiers` (no account ids or account ARNs in versioned files), `scripts` (ruff, mypy, pytest of `aws/scripts` and the templates) |
 | `azure-ci.yml` | called by `ci.yml` | Checks that the placeholder folder exists |
 | `security-scan.yml` | pull requests and pushes to `develop` and `main`, weekly, manual | Drift of the shared scan files against the template, pip-audit, Snyk when configured, gitleaks, Dependabot coverage |
-| `custom-rules-scan.yml` | pushes and pull requests to `develop` and `main` | Organization custom Checkov rules, pinned commit, controls of the target environment (`develop` is dev, `main` is prod); only these rules block |
+| `custom-rules-scan.yml` | pushes and pull requests to `develop` and `main` | Organization custom Checkov rules, always the newest version (`main`), on `aws/cloudformation` and `aws/terraform`; controls of the target environment (`develop` is dev, `main` is prod); only these rules block |
 | `deploy-dev.yml`, `deploy-prod.yml` | push to `develop` / `main` (only when the repository variable `DEPLOY_ON_PUSH` is `true`) or manual | Run `ci.yml`, then the reusable `deploy.yml` with the GitHub environment of the same name |
 | `deploy.yml` | called | Build, front checks, deploy (CloudFormation or Terraform), smoke test |
 | `destroy-dev.yml` | manual, from `develop` | Plan or destroy dev (CloudFormation or Terraform) |

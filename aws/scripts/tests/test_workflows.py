@@ -238,10 +238,10 @@ def check_custom_rules_structure(path: Path) -> Problems:
     problems: Problems = []
     data = load(path)
     env = data.get("env") or {}
-    if env.get("SCAN_DIRECTORY") != "aws":
-        problems.append("SCAN_DIRECTORY must be aws")
-    if not FULL_SHA.fullmatch(str(env.get("RULES_COMMIT", "")).split()[0] if env.get("RULES_COMMIT") else ""):
-        problems.append("RULES_COMMIT must be a full 40-hex SHA")
+    if env.get("SCAN_DIRECTORIES") != "aws/cloudformation aws/terraform":
+        problems.append("SCAN_DIRECTORIES must be aws/cloudformation aws/terraform")
+    if env.get("RULES_REF") != "main":
+        problems.append("RULES_REF must be main (always the newest rules)")
     if env.get("RULES_REPOSITORY") != "nubesegura/nubesegura-checkov-custom-rules":
         problems.append("RULES_REPOSITORY must be the organization rules repository")
     steps = steps_of(data)
@@ -587,9 +587,9 @@ def test_mutation_id_token_in_a_ci_workflow(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("old", "new", "fragment"),
     [
-        ("SCAN_DIRECTORY: aws", "SCAN_DIRECTORY: .", "SCAN_DIRECTORY"),
-        ("RULES_COMMIT: 698ec0039d0ea1c6c3c3a5558e38c0a38069d579", "RULES_COMMIT: v1.2.1", "RULES_COMMIT"),
-        ("RULES_COMMIT: 698ec0039d0ea1c6c3c3a5558e38c0a38069d579", "RULES_COMMIT: 698ec00", "RULES_COMMIT"),
+        ("SCAN_DIRECTORIES: aws/cloudformation aws/terraform", "SCAN_DIRECTORIES: aws/terraform", "SCAN_DIRECTORIES"),
+        ("RULES_REF: main", "RULES_REF: v1.2.1", "RULES_REF"),
+        ("RULES_REF: main", f"RULES_REF: {'a' * 40}", "RULES_REF"),
         ("RULES_REPOSITORY: nubesegura/", "RULES_REPOSITORY: other/", "RULES_REPOSITORY"),
         ("          persist-credentials: false\n", "", "persist-credentials"),
         ("persist-credentials: false", "persist-credentials: true", "persist-credentials"),
