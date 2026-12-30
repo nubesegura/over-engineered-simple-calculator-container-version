@@ -2,7 +2,7 @@
 # rotates. No password goes through Terraform: the state holds the secret ARN only. Only the migration job and the
 # rotation function use the master user; services use the limited application user.
 module "database" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/rds-postgres?ref=v0.4.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/rds-postgres?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -72,7 +72,7 @@ locals {
 }
 
 module "alarms" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/cloudwatch-alarm?ref=v0.5.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/cloudwatch-alarm?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code

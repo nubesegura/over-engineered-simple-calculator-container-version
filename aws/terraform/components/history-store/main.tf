@@ -1,7 +1,7 @@
 # History table of the dynamodb data store with its own customer managed key. Kept by an idle destroy of the
 # environment: it depends on no other unit, and its key is not the environment key.
 module "kms" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/kms-key?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/kms-key?ref=v1.0.0"
 
   context          = var.context
   region_code      = var.region_code
@@ -20,7 +20,7 @@ module "kms" {
 # One on-demand table: history rows and id markers share it. The throttle alarms live in the alarms unit, so that this
 # unit does not depend on the alerts topic.
 module "table" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/dynamodb-table?ref=v0.7.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/dynamodb-table?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code

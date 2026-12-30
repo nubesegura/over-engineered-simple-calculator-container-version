@@ -17,7 +17,7 @@ locals {
 }
 
 module "ingest_bucket" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/s3-bucket?ref=v0.3.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/s3-bucket?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code

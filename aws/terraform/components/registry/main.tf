@@ -5,7 +5,7 @@ locals {
 }
 
 module "repository" {
-  source   = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/ecr-repository?ref=v0.4.0"
+  source   = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/ecr-repository?ref=v1.0.0"
   for_each = local.images_to_keep
 
   context     = var.context

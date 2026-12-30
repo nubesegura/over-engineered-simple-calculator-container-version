@@ -105,7 +105,7 @@ locals {
 }
 
 module "task" {
-  source   = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/ecs-task?ref=v0.4.0"
+  source   = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/ecs-task?ref=v1.0.0"
   for_each = local.services
 
   context     = var.context
@@ -133,7 +133,7 @@ module "task" {
 # Circuit breaker with rollback and tags propagated to the tasks are fixed by the block. The apply does not wait for a
 # stable deployment: a failed first creation would leave a tainted service. The deployment proves it in its own step.
 module "service" {
-  source   = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/ecs-service?ref=v0.4.0"
+  source   = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/ecs-service?ref=v1.0.0"
   for_each = local.services
 
   context     = var.context

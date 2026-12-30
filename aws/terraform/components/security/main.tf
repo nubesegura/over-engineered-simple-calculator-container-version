@@ -1,6 +1,6 @@
 # Customer managed key of the environment, alerts topic and the shared dead-letter queue with its alarm.
 module "kms" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/kms-key?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/kms-key?ref=v1.0.0"
 
   context          = var.context
   region_code      = var.region_code
@@ -21,7 +21,7 @@ module "kms" {
 }
 
 module "alerts" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/sns-topic?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/sns-topic?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -36,7 +36,7 @@ module "alerts" {
 }
 
 module "dead_letter" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/sqs-queue?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/sqs-queue?ref=v1.0.0"
 
   context           = var.context
   region_code       = var.region_code

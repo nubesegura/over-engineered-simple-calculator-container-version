@@ -4,7 +4,7 @@
 data "aws_default_tags" "current" {}
 
 module "schedules" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/nat-scheduler?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/nat-scheduler?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -26,7 +26,7 @@ module "schedules" {
 }
 
 module "function" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/lambda-function?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/lambda-function?ref=v1.0.0"
 
   context          = var.context
   region_code      = var.region_code
