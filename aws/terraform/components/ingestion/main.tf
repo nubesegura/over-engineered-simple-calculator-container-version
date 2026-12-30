@@ -124,7 +124,7 @@ locals {
 }
 
 module "task" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/ecs-task?ref=v0.4.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/ecs-task?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -207,7 +207,7 @@ resource "aws_iam_role_policy" "events" {
 
 # A CSV created under incoming/ starts one task run (3 attempts within 1 hour, then the dead-letter queue).
 module "ingest_rule" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/eventbridge-rule?ref=v0.4.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/eventbridge-rule?ref=v1.0.0"
 
   context         = var.context
   region_code     = var.region_code
@@ -254,7 +254,7 @@ module "ingest_rule" {
 # A task of this cluster alerts when its container exits by itself with a non-zero code or when it never starts. Tasks
 # that the scheduler stops (night stop, deployments) do not: failed health checks reach the healthy host alarms.
 module "task_failed_rule" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/eventbridge-rule?ref=v0.4.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/eventbridge-rule?ref=v1.0.0"
 
   context         = var.context
   region_code     = var.region_code

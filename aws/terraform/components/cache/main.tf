@@ -2,7 +2,7 @@
 # group only, no egress), the matching egress rule on the services group and the replication group with encryption at
 # rest (service key) and in transit.
 module "sg_cache" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/security-group?ref=v0.3.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/security-group?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -32,7 +32,7 @@ resource "aws_vpc_security_group_egress_rule" "services_to_cache" {
 }
 
 module "cache" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/elasticache-redis?ref=v0.3.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/elasticache-redis?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code

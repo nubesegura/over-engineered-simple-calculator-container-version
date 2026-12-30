@@ -10,7 +10,7 @@ data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
 
 module "secret" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/secretsmanager-secret?ref=v0.3.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/secretsmanager-secret?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -23,7 +23,7 @@ module "secret" {
 }
 
 module "function" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/lambda-function?ref=v0.3.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/lambda-function?ref=v1.0.0"
 
   context          = var.context
   region_code      = var.region_code
@@ -114,7 +114,7 @@ locals {
 }
 
 module "rotation_failed" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/eventbridge-rule?ref=v0.3.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/eventbridge-rule?ref=v1.0.0"
 
   context         = var.context
   region_code     = var.region_code
@@ -149,7 +149,7 @@ module "rotation_failed" {
 }
 
 module "migrate" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/ecs-task?ref=v0.4.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/ecs-task?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code

@@ -38,28 +38,28 @@ Blocks come from `nubesegura-terraform-modules`; the tags and their commits are 
 
 | Block | Tag | Module names here (component) | CloudFormation resources it replaces |
 |---|---|---|---|
-| `kms-key` | `v0.2.0` | `kms` (security, history-store) | KMS key and alias |
-| `sns-topic` | `v0.2.0` | `alerts` (security) | SNS topic, topic policy, email subscription |
-| `sqs-queue` | `v0.2.0` | `dead_letter` (security) | SQS queue, queue policy, queue alarm |
-| `vpc` | `v0.2.0` | `vpc` (network) | VPC, subnets, gateway, routes, S3 endpoint, Elastic IP |
-| `security-group` | `v0.2.0` | `sg_alb`, `sg_svc`, `sg_job`, `sg_db` (network) | Security groups and their rules |
-| `security-group` | `v0.3.0` | `sg_cache` (cache) | Cache security group and its rule |
-| `nat-scheduler` | `v0.2.0` | `schedules` (nat-scheduler) | Scheduler role and schedules |
-| `lambda-function` | `v0.2.0` | `function` (nat-scheduler) | Function, role, log group, errors alarm |
-| `lambda-function` | `v0.3.0` | `function` (db-rotation) | Function, role, log group, errors alarm |
-| `ecr-repository` | `v0.4.0` | `repository` (registry) | ECR repositories with lifecycle policy |
-| `s3-bucket` | `v0.3.0` | `ingest_bucket` (storage) | S3 bucket and bucket policy |
-| `rds-postgres` | `v0.4.0` | `database` (database) | DB subnet and parameter groups, instance, log groups, master rotation |
-| `secretsmanager-secret` | `v0.3.0` | `secret` (db-rotation) | Secret, resource policy, rotation schedule |
-| `eventbridge-rule` | `v0.3.0` | `rotation_failed` (db-rotation) | Events rule with its target |
-| `eventbridge-rule` | `v0.4.0` | `ingest_rule`, `task_failed_rule` (ingestion) | Events rules with their targets |
-| `elasticache-redis` | `v0.3.0` | `cache` (cache) | Cache subnet group and replication group |
-| `ecs-cluster` | `v0.4.0` | `cluster` (cluster) | ECS cluster |
-| `ecs-task` | `v0.4.0` | `migrate` (db-rotation), `task` (services, ingestion) | Task definition, log group, execution and task roles |
-| `ecs-service` | `v0.4.0` | `service` (services) | ECS service |
-| `alb` | `v0.4.0` | `alb` (edge) | Load balancer, listeners, target groups, rules, web ACL association |
-| `cloudwatch-alarm` | `v0.5.0` | `alarms` (alarms, database) | Metric alarms |
-| `dynamodb-table` | `v0.7.0` | `table` (history-store) | DynamoDB table |
+| `kms-key` | `v1.0.0` | `kms` (security, history-store) | KMS key and alias |
+| `sns-topic` | `v1.0.0` | `alerts` (security) | SNS topic, topic policy, email subscription |
+| `sqs-queue` | `v1.0.0` | `dead_letter` (security) | SQS queue, queue policy, queue alarm |
+| `vpc` | `v1.0.0` | `vpc` (network) | VPC, subnets, gateway, routes, S3 endpoint, Elastic IP |
+| `security-group` | `v1.0.0` | `sg_alb`, `sg_svc`, `sg_job`, `sg_db` (network) | Security groups and their rules |
+| `security-group` | `v1.0.0` | `sg_cache` (cache) | Cache security group and its rule |
+| `nat-scheduler` | `v1.0.0` | `schedules` (nat-scheduler) | Scheduler role and schedules |
+| `lambda-function` | `v1.0.0` | `function` (nat-scheduler) | Function, role, log group, errors alarm |
+| `lambda-function` | `v1.0.0` | `function` (db-rotation) | Function, role, log group, errors alarm |
+| `ecr-repository` | `v1.0.0` | `repository` (registry) | ECR repositories with lifecycle policy |
+| `s3-bucket` | `v1.0.0` | `ingest_bucket` (storage) | S3 bucket and bucket policy |
+| `rds-postgres` | `v1.0.0` | `database` (database) | DB subnet and parameter groups, instance, log groups, master rotation |
+| `secretsmanager-secret` | `v1.0.0` | `secret` (db-rotation) | Secret, resource policy, rotation schedule |
+| `eventbridge-rule` | `v1.0.0` | `rotation_failed` (db-rotation) | Events rule with its target |
+| `eventbridge-rule` | `v1.0.0` | `ingest_rule`, `task_failed_rule` (ingestion) | Events rules with their targets |
+| `elasticache-redis` | `v1.0.0` | `cache` (cache) | Cache subnet group and replication group |
+| `ecs-cluster` | `v1.0.0` | `cluster` (cluster) | ECS cluster |
+| `ecs-task` | `v1.0.0` | `migrate` (db-rotation), `task` (services, ingestion) | Task definition, log group, execution and task roles |
+| `ecs-service` | `v1.0.0` | `service` (services) | ECS service |
+| `alb` | `v1.0.0` | `alb` (edge) | Load balancer, listeners, target groups, rules, web ACL association |
+| `cloudwatch-alarm` | `v1.0.0` | `alarms` (alarms, database) | Metric alarms |
+| `dynamodb-table` | `v1.0.0` | `table` (history-store) | DynamoDB table |
 
 ## Resource types
 

@@ -2,7 +2,7 @@
 # security groups. The private default route and the NAT gateway belong to the NAT scheduler function, not to the state.
 # No flow logs: prod only, and this path is dev only.
 module "vpc" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/vpc?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/vpc?ref=v1.0.0"
 
   context        = var.context
   region_code    = var.region_code
@@ -26,7 +26,7 @@ resource "aws_vpc_endpoint" "dynamodb" {
 }
 
 module "sg_alb" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/security-group?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/security-group?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -67,7 +67,7 @@ module "sg_alb" {
 }
 
 module "sg_svc" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/security-group?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/security-group?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -102,7 +102,7 @@ module "sg_svc" {
 }
 
 module "sg_job" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/security-group?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/security-group?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
@@ -128,7 +128,7 @@ module "sg_job" {
 }
 
 module "sg_db" {
-  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/security-group?ref=v0.2.0"
+  source = "git::https://github.com/nubesegura/nubesegura-terraform-modules.git//blocks/aws/security-group?ref=v1.0.0"
 
   context     = var.context
   region_code = var.region_code
